@@ -26,6 +26,8 @@
   let socket = null;
   let watchId = null;
   let isSharing = false;
+  let usingHighAccuracy = false;
+  let hasUpgradedAccuracy = false;
   let updatesSent = 0;
   let wakeLock = null;
   let batteryObj = null;
@@ -147,7 +149,11 @@
         showInvalid(ack?.error || 'Tracking link is invalid or revoked.');
         return;
       }
-      setConnBadge('online', 'Sharing Live');
+      if (updatesSent > 0) {
+        setConnBadge('online', 'Sharing Live');
+      } else {
+        setConnBadge('online', 'Waiting for GPS…');
+      }
     });
   }
 
@@ -217,6 +223,20 @@
     els.statusText.textContent = 'Streaming live GPS location to your dashboard…';
     els.statusText.classList.add('live');
     const c = pos.coords;
+
+    // If the user granted Precise location (accuracy <= 200m), silently upgrade to
+    // high-accuracy GPS for speed & finer trails. If they granted Approximate (~1-3km),
+    // stay on standard accuracy so Android Chrome does not re-show the permission prompt.
+    if (
+      !usingHighAccuracy &&
+      !hasUpgradedAccuracy &&
+      Number.isFinite(c.accuracy) &&
+      c.accuracy <= 200
+    ) {
+      hasUpgradedAccuracy = true;
+      startWatch(true);
+    }
+
     const payload = {
       lat: c.latitude,
       lng: c.longitude,
@@ -231,16 +251,38 @@
     sendLocation(payload);
   }
 
+  function startWatch(highAccuracy) {
+    if (watchId !== null) {
+      navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+    }
+    usingHighAccuracy = highAccuracy;
+    watchId = navigator.geolocation.watchPosition(onPosition, onGeoError, {
+      enableHighAccuracy: highAccuracy,
+      maximumAge: highAccuracy ? 5000 : 15000,
+      timeout: highAccuracy ? 12000 : 25000,
+    });
+  }
+
   function onGeoError(err) {
     let msg = 'Unable to retrieve GPS location.';
     if (err.code === 1) {
       msg =
-        'Location permission denied. Please enable Location access for this browser in your phone settings and tap Start again.';
+        'Location permission denied. Tap the lock/tune icon in your browser address bar → Permissions → Location → Allow, then tap Start again.';
       stopSharing(true);
-    } else if (err.code === 2) {
-      msg = 'GPS signal unavailable right now. Move near a window or outdoors and wait a moment.';
-    } else if (err.code === 3) {
-      msg = 'GPS fix timed out — retrying automatically…';
+    } else if (err.code === 2 || err.code === 3) {
+      // If high-accuracy GPS times out indoors or user granted Approximate location,
+      // switch once to standard accuracy without re-prompting for Precise.
+      if (usingHighAccuracy && isSharing) {
+        hideGeoError();
+        els.statusText.textContent = 'Switching to standard location accuracy…';
+        startWatch(false);
+        return;
+      }
+      msg =
+        err.code === 2
+          ? 'Location signal unavailable right now. Make sure phone Location/GPS is turned on.'
+          : 'Waiting for location fix…';
     }
     showGeoError(msg);
   }
@@ -250,6 +292,9 @@
       showGeoError('This browser does not support GPS geolocation.');
       return;
     }
+    if (isSharing && watchId !== null) {
+      return;
+    }
 
     hideGeoError();
     isSharing = true;
@@ -257,18 +302,15 @@
     els.toggleShareBtn.classList.add('stop');
     els.toggleShareBtn.textContent = 'Stop Sharing Location';
     els.statusText.textContent =
-      'Requesting GPS fix… Tap Allow if your browser asks for location access.';
+      'Requesting GPS fix… Select Precise and tap "Allow while visiting the site" once.';
     els.statusText.classList.remove('live');
 
     connectSocket();
     joinTrackerRoom();
     acquireWakeLock();
 
-    watchId = navigator.geolocation.watchPosition(onPosition, onGeoError, {
-      enableHighAccuracy: true,
-      maximumAge: 2500,
-      timeout: 15000,
-    });
+    hasUpgradedAccuracy = false;
+    startWatch(false);
   }
 
   function stopSharing(notifyServer = true) {
