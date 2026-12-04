@@ -248,6 +248,40 @@ html, body {
   color: #fff1f2;
 }
 
+.secondary-action {
+  width: 100%;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 14px;
+  padding: 13px 16px;
+  font-size: 0.94rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: rgba(15, 23, 42, 0.72);
+  color: var(--text);
+  margin-bottom: 16px;
+  transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.secondary-action:hover {
+  background: rgba(30, 41, 59, 0.9);
+  border-color: rgba(148, 163, 184, 0.45);
+}
+
+.secondary-action:active {
+  transform: scale(0.985);
+}
+
+.secondary-action.active {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fecdd3;
+}
+
+.secondary-action:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .telemetry {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

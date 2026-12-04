@@ -21,6 +21,16 @@
     socket: null,
     activeTileKey: 'dark',
     hasAutoFitted: false,
+    watchingDeviceId: null,
+    screenPeerConnection: null,
+    screenSharerSocketId: null,
+  };
+
+  const RTC_CONFIG = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ],
   };
 
   // DOM refs
@@ -58,6 +68,14 @@
     followBanner: document.getElementById('followBanner'),
     followDeviceName: document.getElementById('followDeviceName'),
     stopFollowBtn: document.getElementById('stopFollowBtn'),
+    screenModal: document.getElementById('screenModal'),
+    screenModalTitle: document.getElementById('screenModalTitle'),
+    screenLivePill: document.getElementById('screenLivePill'),
+    screenFullscreenBtn: document.getElementById('screenFullscreenBtn'),
+    closeScreenModalBtn: document.getElementById('closeScreenModalBtn'),
+    screenVideoStage: document.getElementById('screenVideoStage'),
+    screenVideo: document.getElementById('screenVideo'),
+    screenViewerStatus: document.getElementById('screenViewerStatus'),
     toastStack: document.getElementById('toastStack'),
   };
 
@@ -419,6 +437,7 @@
         </div>
         ${coordsHtml}
         <div class="card-actions">
+          ${d.screenSharing ? `<button class="chip-btn screen-live" data-action="watch-screen" data-id="${d.id}">Watch Screen</button>` : ''}
           <button class="chip-btn" data-action="copy" data-id="${d.id}">Copy Link</button>
           <button class="chip-btn" data-action="qr" data-id="${d.id}">QR Code</button>
           <button class="chip-btn${state.followingId === d.id ? ' active' : ''}" data-action="follow" data-id="${d.id}">
@@ -468,6 +487,51 @@
     } catch {
       els.qrContainer.textContent = 'Could not load QR code';
     }
+  }
+
+  function closeScreenPeer() {
+    if (state.screenPeerConnection) {
+      try {
+        state.screenPeerConnection.close();
+      } catch {
+        // Ignore close error
+      }
+      state.screenPeerConnection = null;
+    }
+    state.screenSharerSocketId = null;
+    els.screenVideo.srcObject = null;
+  }
+
+  function closeScreenViewer() {
+    const deviceId = state.watchingDeviceId;
+    state.watchingDeviceId = null;
+    closeScreenPeer();
+    closeModal('screenModal');
+    if (deviceId && state.socket && state.socket.connected) {
+      state.socket.emit('screen:unwatch', { deviceId });
+    }
+  }
+
+  function openScreenViewer(device) {
+    if (!state.socket || !state.socket.connected) {
+      toast('Live WebSocket connection required to watch screen.');
+      return;
+    }
+    closeScreenPeer();
+    state.watchingDeviceId = device.id;
+    els.screenModalTitle.textContent = `${device.name} — Screen`;
+    els.screenLivePill.classList.remove('hidden');
+    els.screenViewerStatus.textContent = 'Connecting to screen stream…';
+    els.screenViewerStatus.classList.remove('hidden');
+    openModal('screenModal');
+
+    state.socket.emit('screen:watch', { deviceId: device.id }, (ack) => {
+      if (!ack?.ok && state.watchingDeviceId === device.id) {
+        els.screenLivePill.classList.add('hidden');
+        els.screenViewerStatus.textContent =
+          ack?.error || 'Device is not currently sharing its screen.';
+      }
+    });
   }
 
   function showPinModal(errMsg = '') {
@@ -635,7 +699,83 @@
       if (state.followingId === id) {
         setFollow(null);
       }
+      if (state.watchingDeviceId === id) {
+        closeScreenViewer();
+      }
       renderDeviceList();
+    });
+
+    socket.on('device:screen-status', ({ id, screenSharing }) => {
+      const device = state.devices.get(id);
+      if (!device) return;
+      device.screenSharing = Boolean(screenSharing);
+      renderDeviceList();
+      if (state.watchingDeviceId === id && !device.screenSharing) {
+        closeScreenPeer();
+        els.screenLivePill.classList.add('hidden');
+        els.screenViewerStatus.textContent = 'Screen sharing ended by the device.';
+        els.screenViewerStatus.classList.remove('hidden');
+      }
+    });
+
+    socket.on('screen:offer', async ({ from, deviceId, sdp }) => {
+      if (state.watchingDeviceId !== deviceId || !from || !sdp) return;
+      closeScreenPeer();
+      state.screenSharerSocketId = from;
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      state.screenPeerConnection = pc;
+
+      pc.ontrack = (event) => {
+        const [remoteStream] = event.streams || [];
+        if (remoteStream) {
+          els.screenVideo.srcObject = remoteStream;
+          els.screenViewerStatus.classList.add('hidden');
+        }
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && state.socket && state.socket.connected) {
+          state.socket.emit('screen:ice', {
+            to: from,
+            candidate: event.candidate,
+          });
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+          els.screenViewerStatus.textContent = 'Screen stream disconnected.';
+          els.screenViewerStatus.classList.remove('hidden');
+        }
+      };
+
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        state.socket.emit('screen:answer', {
+          to: from,
+          sdp: pc.localDescription,
+        });
+      } catch {
+        els.screenViewerStatus.textContent = 'Unable to establish screen stream.';
+        els.screenViewerStatus.classList.remove('hidden');
+      }
+    });
+
+    socket.on('screen:ice', async ({ from, candidate }) => {
+      if (
+        !state.screenPeerConnection ||
+        !candidate ||
+        (state.screenSharerSocketId && from !== state.screenSharerSocketId)
+      ) {
+        return;
+      }
+      try {
+        await state.screenPeerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // Ignore ICE candidate error
+      }
     });
   }
 
@@ -658,6 +798,18 @@
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) backdrop.classList.add('hidden');
     });
+  });
+
+  els.closeScreenModalBtn.addEventListener('click', closeScreenViewer);
+  els.screenModal.addEventListener('click', (e) => {
+    if (e.target === els.screenModal) closeScreenViewer();
+  });
+  els.screenFullscreenBtn.addEventListener('click', () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else if (els.screenVideoStage.requestFullscreen) {
+      els.screenVideoStage.requestFullscreen().catch(() => {});
+    }
   });
 
   els.createForm.addEventListener('submit', async (e) => {
@@ -702,7 +854,9 @@
     const device = state.devices.get(id);
     if (!device) return;
 
-    if (action === 'copy') {
+    if (action === 'watch-screen') {
+      openScreenViewer(device);
+    } else if (action === 'copy') {
       copyText(shareUrlFor(device));
     } else if (action === 'qr') {
       openShareModal(device);

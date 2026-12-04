@@ -177,6 +177,26 @@
     </div>
   </div>
 
+  <!-- Screen Viewer Modal -->
+  <div class="modal-backdrop hidden" id="screenModal" role="dialog" aria-modal="true" aria-labelledby="screenModalTitle">
+    <div class="modal modal-screen">
+      <div class="modal-header">
+        <div class="screen-title-row">
+          <h2 id="screenModalTitle">Live Screen</h2>
+          <span class="screen-live-pill" id="screenLivePill">LIVE</span>
+        </div>
+        <div class="screen-header-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="screenFullscreenBtn">Fullscreen</button>
+          <button class="icon-btn" id="closeScreenModalBtn" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div class="screen-video-stage" id="screenVideoStage">
+        <video id="screenVideo" autoplay playsinline muted></video>
+        <div class="screen-overlay-status" id="screenViewerStatus">Connecting to screen stream…</div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 

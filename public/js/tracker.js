@@ -15,6 +15,8 @@
     statusText: document.getElementById('statusText'),
     geoErrorBox: document.getElementById('geoErrorBox'),
     toggleShareBtn: document.getElementById('toggleShareBtn'),
+    toggleScreenBtn: document.getElementById('toggleScreenBtn'),
+    screenNoticeBox: document.getElementById('screenNoticeBox'),
     speedVal: document.getElementById('speedVal'),
     accuracyVal: document.getElementById('accuracyVal'),
     updatesVal: document.getElementById('updatesVal'),
@@ -32,6 +34,15 @@
   let wakeLock = null;
   let batteryObj = null;
   let lastSendTs = 0;
+  let screenStream = null;
+  let isScreenSharing = false;
+  const peerConnections = new Map(); // viewerId -> RTCPeerConnection
+  const RTC_CONFIG = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ],
+  };
 
   function setConnBadge(mode, label) {
     els.connBadge.className = `conn-badge ${mode}`;
@@ -39,6 +50,7 @@
   }
 
   function showInvalid(message) {
+    stopScreenShare(false);
     stopSharing(false);
     els.trackerCard.classList.add('hidden');
     els.invalidCard.classList.remove('hidden');
@@ -121,7 +133,7 @@
     });
 
     socket.on('connect', () => {
-      if (!isSharing) {
+      if (!isSharing && !isScreenSharing) {
         setConnBadge('online', 'Ready');
         return;
       }
@@ -140,6 +152,35 @@
     socket.on('tracker:revoked', ({ reason }) => {
       showInvalid(reason || 'This tracking link was revoked.');
     });
+
+    socket.on('screen:watcher-join', async ({ viewerId }) => {
+      if (!isScreenSharing || !screenStream || !viewerId) return;
+      await createScreenOffer(viewerId);
+    });
+
+    socket.on('screen:watcher-leave', ({ viewerId }) => {
+      closePeerConnection(viewerId);
+    });
+
+    socket.on('screen:answer', async ({ from, sdp }) => {
+      const pc = peerConnections.get(from);
+      if (!pc || !sdp) return;
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      } catch {
+        // Ignore stale answer
+      }
+    });
+
+    socket.on('screen:ice', async ({ from, candidate }) => {
+      const pc = peerConnections.get(from);
+      if (!pc || !candidate) return;
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // Ignore ICE candidate errors
+      }
+    });
   }
 
   function joinTrackerRoom() {
@@ -149,8 +190,13 @@
         showInvalid(ack?.error || 'Tracking link is invalid or revoked.');
         return;
       }
+      if (isScreenSharing) {
+        socket.emit('screen:status', { sharing: true });
+      }
       if (updatesSent > 0) {
         setConnBadge('online', 'Sharing Live');
+      } else if (isScreenSharing) {
+        setConnBadge('online', 'Screen Live');
       } else {
         setConnBadge('online', 'Waiting for GPS…');
       }
@@ -319,7 +365,7 @@
       navigator.geolocation.clearWatch(watchId);
       watchId = null;
     }
-    if (notifyServer && socket && socket.connected) {
+    if (notifyServer && !isScreenSharing && socket && socket.connected) {
       socket.emit('tracker:stop');
     }
     releaseWakeLock();
@@ -331,7 +377,148 @@
       'Location sharing paused. Tap below whenever you want to resume.';
     els.statusText.classList.remove('live');
     if (socket && socket.connected) {
-      setConnBadge('online', 'Paused');
+      setConnBadge('online', isScreenSharing ? 'Screen Live' : 'Paused');
+    }
+  }
+
+  function showScreenNotice(message, isError = false) {
+    els.screenNoticeBox.textContent = message;
+    els.screenNoticeBox.classList.toggle('error', isError);
+    els.screenNoticeBox.classList.remove('hidden');
+  }
+
+  function hideScreenNotice() {
+    els.screenNoticeBox.classList.add('hidden');
+  }
+
+  function closePeerConnection(viewerId) {
+    const pc = peerConnections.get(viewerId);
+    if (!pc) return;
+    try {
+      pc.close();
+    } catch {
+      // Ignore close error
+    }
+    peerConnections.delete(viewerId);
+  }
+
+  async function createScreenOffer(viewerId) {
+    closePeerConnection(viewerId);
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    peerConnections.set(viewerId, pc);
+
+    for (const track of screenStream.getTracks()) {
+      pc.addTrack(track, screenStream);
+    }
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate && socket && socket.connected) {
+        socket.emit('screen:ice', {
+          to: viewerId,
+          candidate: event.candidate,
+        });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (
+        pc.connectionState === 'failed' ||
+        pc.connectionState === 'closed' ||
+        pc.connectionState === 'disconnected'
+      ) {
+        closePeerConnection(viewerId);
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    if (socket && socket.connected) {
+      socket.emit('screen:offer', {
+        to: viewerId,
+        sdp: pc.localDescription,
+      });
+    }
+  }
+
+  async function startScreenShare() {
+    if (!window.isSecureContext) {
+      showScreenNotice('Screen sharing requires an HTTPS connection.', true);
+      return;
+    }
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      showScreenNotice(
+        'Screen sharing is not supported in this browser (try Chrome/Edge on Desktop or Android).',
+        true
+      );
+      return;
+    }
+    if (isScreenSharing) return;
+
+    hideScreenNotice();
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 15, max: 30 } },
+        audio: false,
+      });
+      screenStream = stream;
+      isScreenSharing = true;
+
+      for (const track of stream.getTracks()) {
+        track.addEventListener('ended', () => {
+          stopScreenShare(true);
+        });
+      }
+
+      els.toggleScreenBtn.classList.add('active');
+      els.toggleScreenBtn.textContent = 'Stop Screen Share';
+      showScreenNotice('Screen sharing is active. Open "Watch Screen" on the dashboard to view.');
+
+      connectSocket();
+      if (socket && socket.connected) {
+        joinTrackerRoom();
+      }
+    } catch (err) {
+      isScreenSharing = false;
+      screenStream = null;
+      if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+        showScreenNotice('Screen share permission was cancelled or denied.', true);
+      } else {
+        showScreenNotice('Could not start screen sharing on this device.', true);
+      }
+    }
+  }
+
+  function stopScreenShare(notifyServer = true) {
+    const wasSharing = isScreenSharing;
+    isScreenSharing = false;
+
+    for (const viewerId of Array.from(peerConnections.keys())) {
+      closePeerConnection(viewerId);
+    }
+
+    if (screenStream) {
+      for (const track of screenStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop error
+        }
+      }
+      screenStream = null;
+    }
+
+    els.toggleScreenBtn.classList.remove('active');
+    els.toggleScreenBtn.textContent = 'Share Screen (Requires Permission)';
+    if (wasSharing) {
+      showScreenNotice('Screen sharing stopped.');
+    }
+
+    if (notifyServer && socket && socket.connected) {
+      socket.emit('screen:status', { sharing: false });
+      if (!isSharing) {
+        socket.emit('tracker:stop');
+        setConnBadge('online', 'Paused');
+      }
     }
   }
 
@@ -343,7 +530,16 @@
     }
   });
 
+  els.toggleScreenBtn.addEventListener('click', () => {
+    if (isScreenSharing) {
+      stopScreenShare(true);
+    } else {
+      startScreenShare();
+    }
+  });
+
   window.addEventListener('beforeunload', () => {
+    stopScreenShare(true);
     if (isSharing && socket && socket.connected) {
       socket.emit('tracker:stop');
     }

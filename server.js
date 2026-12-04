@@ -95,6 +95,26 @@ export function createServer(options = {}) {
   });
 
   const activeSocketsByDeviceId = new Map();
+  const activeScreenByDeviceId = new Map(); // deviceId -> tracker socketId
+
+  function serializeDevice(device, baseUrl = '') {
+    return {
+      ...formatDeviceForClient(device, baseUrl),
+      screenSharing: activeScreenByDeviceId.has(device.id),
+    };
+  }
+
+  function clearScreenShare(deviceId, socketId = null) {
+    if (!deviceId) return;
+    const ownerSocketId = activeScreenByDeviceId.get(deviceId);
+    if (!ownerSocketId) return;
+    if (socketId && ownerSocketId !== socketId) return;
+    activeScreenByDeviceId.delete(deviceId);
+    io.to('dashboards').emit('device:screen-status', {
+      id: deviceId,
+      screenSharing: false,
+    });
+  }
 
   function addTrackerSocket(deviceId, socketId) {
     let set = activeSocketsByDeviceId.get(deviceId);
@@ -163,7 +183,7 @@ export function createServer(options = {}) {
   // Dashboard API routes
   app.get('/api/devices', requireDashboardAuth, (req, res) => {
     const baseUrl = getBaseUrl(req);
-    const devices = store.list().map((d) => formatDeviceForClient(d, baseUrl));
+    const devices = store.list().map((d) => serializeDevice(d, baseUrl));
     res.json({ devices });
   });
 
@@ -175,8 +195,8 @@ export function createServer(options = {}) {
     }
     await store.flush();
     const baseUrl = getBaseUrl(req);
-    const serialized = formatDeviceForClient(device, baseUrl);
-    io.to('dashboards').emit('device:created', formatDeviceForClient(device));
+    const serialized = serializeDevice(device, baseUrl);
+    io.to('dashboards').emit('device:created', serializeDevice(device));
     return res.status(201).json({ device: serialized });
   });
 
@@ -191,12 +211,12 @@ export function createServer(options = {}) {
     }
     await store.flush();
     const baseUrl = getBaseUrl(req);
-    io.to('dashboards').emit('device:updated', formatDeviceForClient(device));
+    io.to('dashboards').emit('device:updated', serializeDevice(device));
     io.to(`tracker:${device.id}`).emit('tracker:meta', {
       name: device.name,
       color: device.color,
     });
-    return res.json({ device: formatDeviceForClient(device, baseUrl) });
+    return res.json({ device: serializeDevice(device, baseUrl) });
   });
 
   app.delete('/api/devices/:id', requireDashboardAuth, async (req, res) => {
@@ -209,6 +229,7 @@ export function createServer(options = {}) {
       reason: 'This tracking link was removed from the dashboard.',
     });
     activeSocketsByDeviceId.delete(deleted.id);
+    activeScreenByDeviceId.delete(deleted.id);
     io.to('dashboards').emit('device:deleted', { id: deleted.id });
     return res.json({ ok: true, id: deleted.id });
   });
@@ -224,7 +245,7 @@ export function createServer(options = {}) {
       trail: device.trail,
       totalDistanceMeters: device.totalDistanceMeters,
     });
-    return res.json({ device: formatDeviceForClient(device, getBaseUrl(req)) });
+    return res.json({ device: serializeDevice(device, getBaseUrl(req)) });
   });
 
   app.get('/api/devices/:id/qr', requireDashboardAuth, async (req, res) => {
@@ -334,7 +355,7 @@ export function createServer(options = {}) {
         return;
       }
       socket.join('dashboards');
-      const devices = store.list().map((d) => formatDeviceForClient(d));
+      const devices = store.list().map((d) => serializeDevice(d));
       socket.emit('devices:sync', { devices });
       if (typeof ack === 'function') {
         ack({ ok: true, count: devices.length });
@@ -408,8 +429,91 @@ export function createServer(options = {}) {
       }
     });
 
+    // Screen sharing signaling (explicit user consent on tracker)
+    socket.on('screen:status', (payload = {}, ack) => {
+      const deviceId = socket.data.deviceId;
+      if (!deviceId) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: 'Tracker session not initialized.' });
+        }
+        return;
+      }
+      const sharing = Boolean(payload?.sharing);
+      if (sharing) {
+        activeScreenByDeviceId.set(deviceId, socket.id);
+        io.to('dashboards').emit('device:screen-status', {
+          id: deviceId,
+          screenSharing: true,
+        });
+      } else {
+        clearScreenShare(deviceId, socket.id);
+      }
+      if (typeof ack === 'function') {
+        ack({ ok: true, screenSharing: sharing });
+      }
+    });
+
+    socket.on('screen:watch', (payload = {}, ack) => {
+      if (!socket.rooms.has('dashboards')) {
+        if (typeof ack === 'function') ack({ ok: false, error: 'Unauthorized' });
+        return;
+      }
+      const deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId.trim() : '';
+      const sharerSocketId = activeScreenByDeviceId.get(deviceId);
+      if (!sharerSocketId) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: 'Device is not currently sharing its screen.' });
+        }
+        return;
+      }
+      io.to(sharerSocketId).emit('screen:watcher-join', {
+        viewerId: socket.id,
+      });
+      if (typeof ack === 'function') {
+        ack({ ok: true });
+      }
+    });
+
+    socket.on('screen:unwatch', (payload = {}) => {
+      if (!socket.rooms.has('dashboards')) return;
+      const deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId.trim() : '';
+      const sharerSocketId = activeScreenByDeviceId.get(deviceId);
+      if (sharerSocketId) {
+        io.to(sharerSocketId).emit('screen:watcher-leave', {
+          viewerId: socket.id,
+        });
+      }
+    });
+
+    socket.on('screen:offer', (payload = {}) => {
+      if (!socket.data.deviceId || typeof payload?.to !== 'string' || !payload?.sdp) return;
+      io.to(payload.to).emit('screen:offer', {
+        from: socket.id,
+        deviceId: socket.data.deviceId,
+        sdp: payload.sdp,
+      });
+    });
+
+    socket.on('screen:answer', (payload = {}) => {
+      if (!socket.rooms.has('dashboards') || typeof payload?.to !== 'string' || !payload?.sdp) return;
+      io.to(payload.to).emit('screen:answer', {
+        from: socket.id,
+        sdp: payload.sdp,
+      });
+    });
+
+    socket.on('screen:ice', (payload = {}) => {
+      if (typeof payload?.to !== 'string' || !payload?.candidate) return;
+      if (!socket.data.deviceId && !socket.rooms.has('dashboards')) return;
+      io.to(payload.to).emit('screen:ice', {
+        from: socket.id,
+        candidate: payload.candidate,
+      });
+    });
+
     socket.on('tracker:stop', () => {
       if (!joinedDeviceId) return;
+      clearScreenShare(joinedDeviceId, socket.id);
       const remaining = removeTrackerSocket(joinedDeviceId, socket.id);
       socket.leave(`tracker:${joinedDeviceId}`);
       if (remaining === 0) {
@@ -429,6 +533,7 @@ export function createServer(options = {}) {
 
     socket.on('disconnect', () => {
       if (!joinedDeviceId) return;
+      clearScreenShare(joinedDeviceId, socket.id);
       const remaining = removeTrackerSocket(joinedDeviceId, socket.id);
       if (remaining === 0) {
         const device = store.setOnline(joinedDeviceId, false);

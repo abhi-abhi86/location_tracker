@@ -29,6 +29,7 @@ test('full lifecycle: create device links, stream GPS trail, export GPX/GeoJSON,
     assert.equal(homeRes.status, 200);
     const homeHtml = await homeRes.text();
     assert.match(homeHtml, /PulseTrack/);
+    assert.match(homeHtml, /screenModal/);
 
     // Socket.IO polling handshake check
     const sioRes = await fetch(`${srv.baseUrl}/socket.io/?EIO=4&transport=polling`);
@@ -45,6 +46,7 @@ test('full lifecycle: create device links, stream GPS trail, export GPX/GeoJSON,
     assert.equal(create1.status, 201);
     const { device: d1 } = await create1.json();
     assert.equal(d1.name, 'My iPhone');
+    assert.equal(d1.screenSharing, false);
     assert.ok(d1.token.length >= 16);
     assert.match(d1.shareUrl, /\/track\//);
 
@@ -60,6 +62,7 @@ test('full lifecycle: create device links, stream GPS trail, export GPX/GeoJSON,
     assert.equal(trackPageRes.status, 200);
     const trackHtml = await trackPageRes.text();
     assert.match(trackHtml, /Start Sharing Location/);
+    assert.match(trackHtml, /toggleScreenBtn/);
 
     const metaRes = await fetch(`${srv.baseUrl}/api/track/${d1.token}`);
     assert.equal(metaRes.status, 200);
@@ -221,6 +224,148 @@ test('supports custom fancy link slugs on create and rename', async () => {
     const newRes = await fetch(`${srv.baseUrl}/api/track/nova-drift`);
     assert.equal(newRes.status, 200);
   } finally {
+    await srv.close();
+  }
+});
+
+function connectSocketIO(wsUrl) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const events = [];
+    const waiters = [];
+    let sid = null;
+
+    function dispatch(packet) {
+      if (packet === '2') {
+        ws.send('3');
+        return;
+      }
+      if (packet.startsWith('40')) {
+        const payload = JSON.parse(packet.slice(2) || '{}');
+        sid = payload.sid;
+        resolve({
+          ws,
+          get sid() {
+            return sid;
+          },
+          emit(event, data) {
+            ws.send(`42${JSON.stringify([event, data])}`);
+          },
+          waitFor(eventName, timeoutMs = 3000) {
+            const idx = events.findIndex((e) => e.name === eventName);
+            if (idx !== -1) {
+              return Promise.resolve(events.splice(idx, 1)[0].data);
+            }
+            return new Promise((res, rej) => {
+              const timer = setTimeout(() => {
+                rej(new Error(`Timed out waiting for event "${eventName}"`));
+              }, timeoutMs);
+              waiters.push({ eventName, res, timer });
+            });
+          },
+          close() {
+            ws.close();
+          },
+        });
+        return;
+      }
+      if (packet.startsWith('42')) {
+        const [name, data] = JSON.parse(packet.slice(2));
+        const waiterIdx = waiters.findIndex((w) => w.eventName === name);
+        if (waiterIdx !== -1) {
+          const [w] = waiters.splice(waiterIdx, 1);
+          clearTimeout(w.timer);
+          w.res(data);
+        } else {
+          events.push({ name, data });
+        }
+      }
+    }
+
+    ws.addEventListener('message', (msg) => {
+      const text = String(msg.data);
+      if (text.startsWith('0')) {
+        ws.send('40');
+        return;
+      }
+      dispatch(text);
+    });
+    ws.addEventListener('error', (err) => reject(err));
+  });
+}
+
+test('screen-sharing WebRTC signaling works end-to-end over Socket.IO', async () => {
+  const srv = await startTestServer({ dashboardPin: '' });
+  let dash = null;
+  let tracker = null;
+  try {
+    const createRes = await fetch(`${srv.baseUrl}/api/devices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Screen Device' }),
+    });
+    assert.equal(createRes.status, 201);
+    const { device } = await createRes.json();
+
+    const wsUrl = srv.baseUrl.replace(/^http/, 'ws') + '/socket.io/?EIO=4&transport=websocket';
+    dash = await connectSocketIO(wsUrl);
+    tracker = await connectSocketIO(wsUrl);
+
+    dash.emit('join:dashboard', { pin: '' });
+    const sync = await dash.waitFor('devices:sync');
+    assert.equal(sync.devices.length, 1);
+    assert.equal(sync.devices[0].screenSharing, false);
+
+    tracker.emit('join:tracker', { token: device.token });
+    const onlineStatus = await dash.waitFor('device:status');
+    assert.equal(onlineStatus.online, true);
+
+    // Tracker starts screen sharing after user consent
+    tracker.emit('screen:status', { sharing: true });
+    const screenOn = await dash.waitFor('device:screen-status');
+    assert.equal(screenOn.id, device.id);
+    assert.equal(screenOn.screenSharing, true);
+
+    // Dashboard requests to watch screen -> tracker receives watcher-join
+    dash.emit('screen:watch', { deviceId: device.id });
+    const watcherJoin = await tracker.waitFor('screen:watcher-join');
+    assert.equal(watcherJoin.viewerId, dash.sid);
+
+    // Tracker sends WebRTC offer -> dashboard receives offer
+    tracker.emit('screen:offer', {
+      to: watcherJoin.viewerId,
+      sdp: { type: 'offer', sdp: 'v=0-mock-offer' },
+    });
+    const offer = await dash.waitFor('screen:offer');
+    assert.equal(offer.deviceId, device.id);
+    assert.equal(offer.sdp.type, 'offer');
+
+    // Dashboard sends WebRTC answer -> tracker receives answer
+    dash.emit('screen:answer', {
+      to: offer.from,
+      sdp: { type: 'answer', sdp: 'v=0-mock-answer' },
+    });
+    const answer = await tracker.waitFor('screen:answer');
+    assert.equal(answer.from, dash.sid);
+    assert.equal(answer.sdp.type, 'answer');
+
+    // ICE candidate exchange
+    tracker.emit('screen:ice', {
+      to: dash.sid,
+      candidate: { candidate: 'candidate:1 1 udp 2122260223 127.0.0.1 50000 typ host' },
+    });
+    const ice = await dash.waitFor('screen:ice');
+    assert.equal(ice.from, tracker.sid);
+    assert.match(ice.candidate.candidate, /typ host/);
+
+    // Tracker stops screen sharing -> dashboard notified
+    tracker.emit('screen:status', { sharing: false });
+    const screenOff = await dash.waitFor('device:screen-status');
+    assert.equal(screenOff.id, device.id);
+    assert.equal(screenOff.screenSharing, false);
+  } finally {
+    dash?.close();
+    tracker?.close();
     await srv.close();
   }
 });
