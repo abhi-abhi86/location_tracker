@@ -99,6 +99,17 @@
     }
   });
 
+  // If wakeLock couldn't be acquired before a user gesture, retry on first touch/click
+  document.addEventListener(
+    'pointerdown',
+    () => {
+      if (isSharing && !wakeLock) {
+        acquireWakeLock();
+      }
+    },
+    { passive: true }
+  );
+
   function connectSocket() {
     if (socket) return;
     socket = io({
@@ -201,6 +212,8 @@
 
   function onPosition(pos) {
     hideGeoError();
+    els.statusText.textContent = 'Streaming live GPS location to your dashboard…';
+    els.statusText.classList.add('live');
     const c = pos.coords;
     const payload = {
       lat: c.latitude,
@@ -241,8 +254,9 @@
     els.radarStage.classList.add('active');
     els.toggleShareBtn.classList.add('stop');
     els.toggleShareBtn.textContent = 'Stop Sharing Location';
-    els.statusText.textContent = 'Streaming live GPS location to your dashboard…';
-    els.statusText.classList.add('live');
+    els.statusText.textContent =
+      'Requesting GPS fix… Tap Allow if your browser asks for location access.';
+    els.statusText.classList.remove('live');
 
     connectSocket();
     joinTrackerRoom();
@@ -314,8 +328,15 @@
       els.deviceName.textContent = data.device.name;
       applyAccent(data.device.color);
       els.trackerCard.classList.remove('hidden');
-      setConnBadge('online', 'Ready');
+      setConnBadge('online', 'Connecting…');
       connectSocket();
+
+      // Automatically request browser location permission & start sharing on open
+      if (window.isSecureContext && 'geolocation' in navigator) {
+        startSharing();
+      } else {
+        setConnBadge('online', 'Ready');
+      }
     } catch {
       showInvalid('Could not connect to the tracking server. Please check your internet connection.');
     }
