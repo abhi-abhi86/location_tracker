@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseTrack — Live Mobile Location Tracker</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="/css/dashboard.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <span class="pulse-ring"></span>
+            <span class="pulse-core"></span>
+          </div>
+          <div>
+            <h1>PulseTrack</h1>
+            <p class="subtitle">Live GPS &amp; Trail Telemetry</p>
+          </div>
+        </div>
+        <button class="icon-btn mobile-only" id="closeSidebarBtn" title="Close panel" aria-label="Close panel">&times;</button>
+      </div>
+
+      <div class="status-strip">
+        <div class="conn-pill" id="connPill">
+          <span class="dot"></span>
+          <span id="connText">Connecting…</span>
+        </div>
+        <div class="counts-pill">
+          <span id="onlineCount">0</span> online · <span id="totalCount">0</span> links
+        </div>
+      </div>
+
+      <div class="https-banner hidden" id="httpsBanner">
+        <strong>HTTPS required on mobile:</strong> Deploy this app (Render/Railway) or use an HTTPS tunnel so mobile browsers allow GPS access.
+      </div>
+
+      <div class="sidebar-actions">
+        <button class="btn btn-primary btn-block" id="openCreateBtn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          Create Mobile Link
+        </button>
+      </div>
+
+      <div class="device-list" id="deviceList">
+        <div class="empty-state" id="emptyState">
+          <div class="empty-icon">📍</div>
+          <h3>No device links yet</h3>
+          <p>Create a tracking link, send it to your mobile phone or scan the QR code, and watch its live movement on the map.</p>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Map Canvas -->
+    <main class="map-stage">
+      <div id="map"></div>
+
+      <button class="floating-menu-btn mobile-only" id="openSidebarBtn" aria-label="Open devices panel">
+        <span>Devices</span>
+        <span class="badge" id="mobileBadgeCount">0</span>
+      </button>
+
+      <div class="map-toolbar">
+        <div class="segmented" role="group" aria-label="Map style">
+          <button class="seg-btn active" data-layer="dark">Dark</button>
+          <button class="seg-btn" data-layer="street">Street</button>
+          <button class="seg-btn" data-layer="satellite">Satellite</button>
+        </div>
+        <button class="tool-btn" id="toggleTrailsBtn" title="Toggle movement trails">
+          Trails: On
+        </button>
+        <button class="tool-btn" id="fitAllBtn" title="Fit all devices in view">
+          Fit All
+        </button>
+      </div>
+
+      <div class="follow-banner hidden" id="followBanner">
+        <span>Following <strong id="followDeviceName"></strong></span>
+        <button class="btn-link" id="stopFollowBtn">Stop</button>
+      </div>
+    </main>
+  </div>
+
+  <!-- Create Device Modal -->
+  <div class="modal-backdrop hidden" id="createModal" role="dialog" aria-modal="true" aria-labelledby="createModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="createModalTitle">Create Tracking Link</h2>
+        <button class="icon-btn" data-close-modal="createModal" aria-label="Close">&times;</button>
+      </div>
+      <form id="createForm">
+        <div class="form-group">
+          <label for="deviceNameInput">Device Name</label>
+          <input
+            type="text"
+            id="deviceNameInput"
+            placeholder="e.g., My Phone, Bike Tracker, Spare Android"
+            maxlength="50"
+            required
+            autocomplete="off"
+          />
+        </div>
+        <div class="form-group">
+          <label>Marker &amp; Trail Color</label>
+          <div class="color-swatches" id="colorSwatches"></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="createModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Generate Link</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Share / QR Modal -->
+  <div class="modal-backdrop hidden" id="shareModal" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle">
+    <div class="modal modal-share">
+      <div class="modal-header">
+        <h2 id="shareModalTitle">Connect Your Mobile</h2>
+        <button class="icon-btn" data-close-modal="shareModal" aria-label="Close">&times;</button>
+      </div>
+      <div class="share-body">
+        <p class="share-hint">
+          Open this link on <strong id="shareDeviceName"></strong> (or scan the QR code with your phone camera) and tap <em>Start Sharing Location</em>.
+        </p>
+        <div class="qr-box" id="qrContainer">
+          <span class="muted">Generating QR…</span>
+        </div>
+        <div class="link-copy-row">
+          <input type="text" id="shareUrlInput" readonly aria-label="Shareable tracking URL" />
+          <button class="btn btn-primary" id="copyShareUrlBtn">Copy</button>
+        </div>
+        <div class="share-quick-actions">
+          <a class="btn btn-ghost" id="whatsappShareBtn" target="_blank" rel="noopener noreferrer">Send via WhatsApp</a>
+          <a class="btn btn-ghost" id="openLinkPreviewBtn" target="_blank" rel="noopener noreferrer">Open Link</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PIN Lock Modal -->
+  <div class="modal-backdrop hidden" id="pinModal" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="pinModalTitle">Dashboard Locked</h2>
+      </div>
+      <form id="pinForm">
+        <p class="share-hint">Enter your dashboard PIN to view live devices and manage tracking links.</p>
+        <div class="form-group">
+          <label for="pinInput">Dashboard PIN</label>
+          <input type="password" id="pinInput" placeholder="Enter PIN" required autocomplete="current-password" />
+          <p class="form-error hidden" id="pinError"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-primary btn-block">Unlock Dashboard</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/js/dashboard.js"></script>
+</body>
+</html>

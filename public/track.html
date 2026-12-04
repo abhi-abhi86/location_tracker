@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0b1120" />
+  <title>PulseTrack — Mobile Location Sharing</title>
+  <link rel="stylesheet" href="/css/tracker.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="top-bar">
+      <div class="brand-row">
+        <span class="brand-dot" id="brandDot"></span>
+        <span class="brand-name">PulseTrack</span>
+      </div>
+      <div class="conn-badge" id="connBadge">
+        <span class="dot"></span>
+        <span id="connLabel">Checking link…</span>
+      </div>
+    </header>
+
+    <!-- Error / Invalid Link Card -->
+    <section class="card error-card hidden" id="invalidCard">
+      <div class="big-emoji">🔗</div>
+      <h1>Link Unavailable</h1>
+      <p id="invalidMessage">This tracking link is invalid or has been deleted from the dashboard.</p>
+    </section>
+
+    <!-- Main Tracker Card -->
+    <section class="card tracker-card hidden" id="trackerCard">
+      <div class="device-header">
+        <span class="eyebrow">Connected Device</span>
+        <h1 id="deviceName">Mobile Device</h1>
+      </div>
+
+      <div class="alert-box hidden" id="httpsWarning">
+        <strong>HTTPS Required:</strong> Mobile browsers block GPS on insecure HTTP links. Open this app via its deployed <code>https://</code> URL.
+      </div>
+
+      <div class="radar-stage" id="radarStage">
+        <div class="radar-ring ring-1"></div>
+        <div class="radar-ring ring-2"></div>
+        <div class="radar-core" id="radarCore">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 21s-6-5.686-6-10a6 6 0 1 1 12 0c0 4.314-6 10-6 10z"/>
+            <circle cx="12" cy="11" r="2.2"/>
+          </svg>
+        </div>
+      </div>
+
+      <p class="status-text" id="statusText">
+        Tap below to share your live GPS location, speed, and movement trail with your dashboard.
+      </p>
+
+      <div class="alert-box error hidden" id="geoErrorBox"></div>
+
+      <button class="primary-action" id="toggleShareBtn">
+        Start Sharing Location
+      </button>
+
+      <div class="telemetry">
+        <div class="metric">
+          <span class="metric-label">Speed</span>
+          <span class="metric-value" id="speedVal">—</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Accuracy</span>
+          <span class="metric-value" id="accuracyVal">—</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Updates Sent</span>
+          <span class="metric-value" id="updatesVal">0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Last Sent</span>
+          <span class="metric-value" id="lastSentVal">—</span>
+        </div>
+      </div>
+
+      <div class="coords-box" id="coordsBox">
+        <span class="coords-label">Coordinates</span>
+        <span class="coords-val" id="coordsVal">Not sharing yet</span>
+      </div>
+
+      <div class="footer-note" id="wakeLockNote">
+        Keep this browser tab open while sharing so your phone continues sending live GPS updates.
+      </div>
+    </section>
+  </main>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/js/tracker.js"></script>
+</body>
+</html>

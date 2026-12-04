@@ -1,0 +1,438 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import QRCode from 'qrcode';
+import { Server as SocketIOServer } from 'socket.io';
+import { DeviceStore, toGeoJSON, toGPX } from './src/store.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getBaseUrl(req) {
+  const configured = process.env.PUBLIC_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+  const proto = req.headers['x-forwarded-proto']
+    ? String(req.headers['x-forwarded-proto']).split(',')[0].trim()
+    : req.protocol;
+  const host = req.headers['x-forwarded-host']
+    ? String(req.headers['x-forwarded-host']).split(',')[0].trim()
+    : req.get('host');
+  return `${proto}://${host}`;
+}
+
+function formatDeviceForClient(device, baseUrl = '') {
+  return {
+    ...device,
+    sharePath: `/track/${device.token}`,
+    shareUrl: baseUrl ? `${baseUrl}/track/${device.token}` : `/track/${device.token}`,
+  };
+}
+
+export function createServer(options = {}) {
+  const dashboardPin =
+    options.dashboardPin !== undefined
+      ? options.dashboardPin
+      : (process.env.DASHBOARD_PIN || '').trim();
+
+  const dataFile =
+    options.dataFile !== undefined
+      ? options.dataFile
+      : process.env.DISABLE_PERSISTENCE === 'true'
+        ? null
+        : process.env.DATA_FILE || path.join(__dirname, 'data', 'store.json');
+
+  const store = new DeviceStore(dataFile);
+  const app = express();
+  const httpServer = http.createServer(app);
+  const io = new SocketIOServer(httpServer, {
+    cors: { origin: false },
+    pingInterval: 20000,
+    pingTimeout: 25000,
+  });
+
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '64kb' }));
+  app.use(express.static(path.join(__dirname, 'public')));
+
+  const activeSocketsByDeviceId = new Map();
+
+  function addTrackerSocket(deviceId, socketId) {
+    let set = activeSocketsByDeviceId.get(deviceId);
+    if (!set) {
+      set = new Set();
+      activeSocketsByDeviceId.set(deviceId, set);
+    }
+    set.add(socketId);
+  }
+
+  function removeTrackerSocket(deviceId, socketId) {
+    const set = activeSocketsByDeviceId.get(deviceId);
+    if (!set) return 0;
+    set.delete(socketId);
+    if (set.size === 0) {
+      activeSocketsByDeviceId.delete(deviceId);
+      return 0;
+    }
+    return set.size;
+  }
+
+  function isPinValid(candidate) {
+    if (!dashboardPin) return true;
+    return safeEqual(String(candidate || ''), dashboardPin);
+  }
+
+  function requireDashboardAuth(req, res, next) {
+    if (!dashboardPin) return next();
+    const headerPin = req.headers['x-dashboard-pin'];
+    const queryPin = req.query.pin;
+    const candidate =
+      typeof headerPin === 'string'
+        ? headerPin
+        : typeof queryPin === 'string'
+          ? queryPin
+          : '';
+    if (!isPinValid(candidate)) {
+      return res.status(401).json({ error: 'Invalid or missing dashboard PIN' });
+    }
+    return next();
+  }
+
+  // Health check for Render / Railway / uptime probes
+  app.get('/health', (_req, res) => {
+    const devices = store.list();
+    res.json({
+      status: 'ok',
+      uptimeSec: Math.round(process.uptime()),
+      devicesCount: devices.length,
+      onlineCount: devices.filter((d) => d.online).length,
+    });
+  });
+
+  app.get('/api/auth/status', (_req, res) => {
+    res.json({ pinRequired: Boolean(dashboardPin) });
+  });
+
+  app.post('/api/auth/verify', (req, res) => {
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
+    if (!isPinValid(pin)) {
+      return res.status(401).json({ ok: false, error: 'Incorrect PIN' });
+    }
+    return res.json({ ok: true });
+  });
+
+  // Dashboard API routes
+  app.get('/api/devices', requireDashboardAuth, (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    const devices = store.list().map((d) => formatDeviceForClient(d, baseUrl));
+    res.json({ devices });
+  });
+
+  app.post('/api/devices', requireDashboardAuth, (req, res) => {
+    const { name, color } = req.body || {};
+    const device = store.create({ name, color });
+    const baseUrl = getBaseUrl(req);
+    const serialized = formatDeviceForClient(device, baseUrl);
+    io.to('dashboards').emit('device:created', formatDeviceForClient(device));
+    res.status(201).json({ device: serialized });
+  });
+
+  app.patch('/api/devices/:id', requireDashboardAuth, (req, res) => {
+    const { name, color } = req.body || {};
+    const device = store.update(req.params.id, { name, color });
+    if (!device) {
+      return res.status(404).json({ error: 'Device not found' });
+    }
+    const baseUrl = getBaseUrl(req);
+    io.to('dashboards').emit('device:updated', formatDeviceForClient(device));
+    io.to(`tracker:${device.id}`).emit('tracker:meta', {
+      name: device.name,
+      color: device.color,
+    });
+    return res.json({ device: formatDeviceForClient(device, baseUrl) });
+  });
+
+  app.delete('/api/devices/:id', requireDashboardAuth, (req, res) => {
+    const deleted = store.delete(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ error: 'Device not found' });
+    }
+    io.to(`tracker:${deleted.id}`).emit('tracker:revoked', {
+      reason: 'This tracking link was removed from the dashboard.',
+    });
+    activeSocketsByDeviceId.delete(deleted.id);
+    io.to('dashboards').emit('device:deleted', { id: deleted.id });
+    return res.json({ ok: true, id: deleted.id });
+  });
+
+  app.post('/api/devices/:id/clear-trail', requireDashboardAuth, (req, res) => {
+    const device = store.clearTrail(req.params.id);
+    if (!device) {
+      return res.status(404).json({ error: 'Device not found' });
+    }
+    io.to('dashboards').emit('device:trail_cleared', {
+      id: device.id,
+      trail: device.trail,
+      totalDistanceMeters: device.totalDistanceMeters,
+    });
+    return res.json({ device: formatDeviceForClient(device, getBaseUrl(req)) });
+  });
+
+  app.get('/api/devices/:id/qr', requireDashboardAuth, async (req, res) => {
+    const device = store.getById(req.params.id);
+    if (!device) {
+      return res.status(404).json({ error: 'Device not found' });
+    }
+    try {
+      const shareUrl = `${getBaseUrl(req)}/track/${device.token}`;
+      const svg = await QRCode.toString(shareUrl, {
+        type: 'svg',
+        margin: 2,
+        width: 280,
+        color: {
+          dark: '#0f172a',
+          light: '#ffffff',
+        },
+      });
+      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(svg);
+    } catch (err) {
+      return res.status(500).json({ error: 'Failed to generate QR code' });
+    }
+  });
+
+  app.get('/api/devices/:id/export', requireDashboardAuth, (req, res) => {
+    const device = store.getById(req.params.id);
+    if (!device) {
+      return res.status(404).json({ error: 'Device not found' });
+    }
+    const format = String(req.query.format || 'geojson').toLowerCase();
+    const safeSlug =
+      device.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') ||
+      device.id;
+
+    if (format === 'gpx') {
+      const gpx = toGPX(device);
+      res.setHeader('Content-Type', 'application/gpx+xml; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeSlug}-trail.gpx"`
+      );
+      return res.send(gpx);
+    }
+
+    const geojson = toGeoJSON(device);
+    res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeSlug}-trail.geojson"`
+    );
+    return res.send(JSON.stringify(geojson, null, 2));
+  });
+
+  // Public mobile tracker endpoints (authenticated by high-entropy token)
+  app.get('/track/:token', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'track.html'));
+  });
+
+  app.get('/api/track/:token', (req, res) => {
+    const device = store.getByToken(req.params.token);
+    if (!device) {
+      return res.status(404).json({ valid: false, error: 'Tracking link not found or revoked' });
+    }
+    return res.json({
+      valid: true,
+      device: {
+        id: device.id,
+        name: device.name,
+        color: device.color,
+        online: device.online,
+        lastSeen: device.lastSeen,
+      },
+    });
+  });
+
+  // HTTP fallback for mobile location updates (when WS reconnects or cellular drops WS)
+  app.post('/api/track/:token/location', (req, res) => {
+    const result = store.recordLocation(req.params.token, req.body);
+    if (result.error) {
+      const status = result.error === 'Device not found' ? 404 : 400;
+      return res.status(status).json({ error: result.error });
+    }
+    io.to('dashboards').emit('device:location', {
+      id: result.device.id,
+      latest: result.point,
+      trailAppended: result.trailAppended,
+      trailLength: result.device.trail.length,
+      totalDistanceMeters: result.device.totalDistanceMeters,
+      online: true,
+      lastSeen: result.device.lastSeen,
+    });
+    return res.json({ ok: true, timestamp: result.point.timestamp });
+  });
+
+  // Socket.IO realtime events
+  io.on('connection', (socket) => {
+    let joinedDeviceId = null;
+
+    socket.on('join:dashboard', (payload = {}, ack) => {
+      if (!isPinValid(payload?.pin)) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: 'Invalid dashboard PIN' });
+        }
+        return;
+      }
+      socket.join('dashboards');
+      const devices = store.list().map((d) => formatDeviceForClient(d));
+      socket.emit('devices:sync', { devices });
+      if (typeof ack === 'function') {
+        ack({ ok: true, count: devices.length });
+      }
+    });
+
+    socket.on('join:tracker', (payload = {}, ack) => {
+      const token = typeof payload?.token === 'string' ? payload.token.trim() : '';
+      const device = store.getByToken(token);
+      if (!device) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: 'Tracking link is invalid or has been revoked.' });
+        }
+        return;
+      }
+
+      joinedDeviceId = device.id;
+      socket.data.trackerToken = token;
+      socket.data.deviceId = device.id;
+      socket.join(`tracker:${device.id}`);
+      addTrackerSocket(device.id, socket.id);
+
+      store.setOnline(device.id, true);
+      io.to('dashboards').emit('device:status', {
+        id: device.id,
+        online: true,
+        lastSeen: device.lastSeen,
+      });
+
+      if (typeof ack === 'function') {
+        ack({
+          ok: true,
+          device: {
+            id: device.id,
+            name: device.name,
+            color: device.color,
+          },
+        });
+      }
+    });
+
+    socket.on('location:update', (payload = {}, ack) => {
+      const token = socket.data.trackerToken;
+      if (!token) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: 'Tracker session not initialized.' });
+        }
+        return;
+      }
+
+      const result = store.recordLocation(token, payload);
+      if (result.error) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, error: result.error });
+        }
+        return;
+      }
+
+      io.to('dashboards').emit('device:location', {
+        id: result.device.id,
+        latest: result.point,
+        trailAppended: result.trailAppended,
+        trailLength: result.device.trail.length,
+        totalDistanceMeters: result.device.totalDistanceMeters,
+        online: true,
+        lastSeen: result.device.lastSeen,
+      });
+
+      if (typeof ack === 'function') {
+        ack({ ok: true, timestamp: result.point.timestamp });
+      }
+    });
+
+    socket.on('tracker:stop', () => {
+      if (!joinedDeviceId) return;
+      const remaining = removeTrackerSocket(joinedDeviceId, socket.id);
+      socket.leave(`tracker:${joinedDeviceId}`);
+      if (remaining === 0) {
+        const device = store.setOnline(joinedDeviceId, false);
+        if (device) {
+          io.to('dashboards').emit('device:status', {
+            id: device.id,
+            online: false,
+            lastSeen: device.lastSeen,
+          });
+        }
+      }
+      joinedDeviceId = null;
+      socket.data.trackerToken = null;
+      socket.data.deviceId = null;
+    });
+
+    socket.on('disconnect', () => {
+      if (!joinedDeviceId) return;
+      const remaining = removeTrackerSocket(joinedDeviceId, socket.id);
+      if (remaining === 0) {
+        const device = store.setOnline(joinedDeviceId, false);
+        if (device) {
+          io.to('dashboards').emit('device:status', {
+            id: device.id,
+            online: false,
+            lastSeen: device.lastSeen,
+          });
+        }
+      }
+    });
+  });
+
+  // Fallback to dashboard for root
+  app.get('/', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  });
+
+  return { app, httpServer, io, store };
+}
+
+const isMainModule =
+  process.argv[1] && path.resolve(process.argv[1]) === __filename;
+
+if (isMainModule) {
+  const PORT = Number(process.env.PORT) || 3000;
+  const HOST = process.env.HOST || '0.0.0.0';
+  const { httpServer, store } = createServer();
+
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`Location Tracker listening on http://${HOST}:${PORT}`);
+    if (process.env.DASHBOARD_PIN) {
+      console.log('Dashboard PIN protection: ENABLED');
+    }
+  });
+
+  const shutdown = () => {
+    store.saveNow();
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
