@@ -185,3 +185,42 @@ test('dashboard PIN protection guards management API while keeping token links u
     await srv.close();
   }
 });
+
+test('supports custom fancy link slugs on create and rename', async () => {
+  const srv = await startTestServer({ dashboardPin: '' });
+  try {
+    const createRes = await fetch(`${srv.baseUrl}/api/devices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Aurora Pulse', slug: 'Aurora Pulse' }),
+    });
+    assert.equal(createRes.status, 201);
+    const { device } = await createRes.json();
+    assert.equal(device.token, 'aurora-pulse');
+
+    // Duplicate slug rejected with 409
+    const dupRes = await fetch(`${srv.baseUrl}/api/devices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Another', slug: 'aurora-pulse' }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    // Rename slug via PATCH
+    const patchRes = await fetch(`${srv.baseUrl}/api/devices/${device.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Nova Drift', slug: 'nova-drift' }),
+    });
+    assert.equal(patchRes.status, 200);
+    const { device: renamed } = await patchRes.json();
+    assert.equal(renamed.token, 'nova-drift');
+
+    const oldRes = await fetch(`${srv.baseUrl}/api/track/aurora-pulse`);
+    assert.equal(oldRes.status, 404);
+    const newRes = await fetch(`${srv.baseUrl}/api/track/nova-drift`);
+    assert.equal(newRes.status, 200);
+  } finally {
+    await srv.close();
+  }
+});

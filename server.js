@@ -140,19 +140,25 @@ export function createServer(options = {}) {
   });
 
   app.post('/api/devices', requireDashboardAuth, (req, res) => {
-    const { name, color } = req.body || {};
-    const device = store.create({ name, color });
+    const { name, color, slug } = req.body || {};
+    const device = store.create({ name, color, slug });
+    if (device?.error) {
+      return res.status(device.status || 400).json({ error: device.error });
+    }
     const baseUrl = getBaseUrl(req);
     const serialized = formatDeviceForClient(device, baseUrl);
     io.to('dashboards').emit('device:created', formatDeviceForClient(device));
-    res.status(201).json({ device: serialized });
+    return res.status(201).json({ device: serialized });
   });
 
   app.patch('/api/devices/:id', requireDashboardAuth, (req, res) => {
-    const { name, color } = req.body || {};
-    const device = store.update(req.params.id, { name, color });
+    const { name, color, slug } = req.body || {};
+    const device = store.update(req.params.id, { name, color, slug });
     if (!device) {
       return res.status(404).json({ error: 'Device not found' });
+    }
+    if (device.error) {
+      return res.status(device.status || 400).json({ error: device.error });
     }
     const baseUrl = getBaseUrl(req);
     io.to('dashboards').emit('device:updated', formatDeviceForClient(device));

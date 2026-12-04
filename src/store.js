@@ -38,6 +38,16 @@ function sanitizeName(name) {
   return cleaned || 'Mobile Device';
 }
 
+export function sanitizeSlug(slug) {
+  if (typeof slug !== 'string') return '';
+  return slug
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+}
+
 function finiteOrNull(value, min = -Infinity, max = Infinity) {
   if (value === null || value === undefined || value === '') return null;
   const num = Number(value);
@@ -132,9 +142,21 @@ export class DeviceStore {
     return id ? this.devicesById.get(id) || null : null;
   }
 
-  create({ name, color } = {}) {
+  create({ name, color, slug } = {}) {
     const id = crypto.randomBytes(8).toString('hex');
-    const token = crypto.randomBytes(14).toString('base64url');
+    let token = crypto.randomBytes(14).toString('base64url');
+
+    if (slug !== undefined && String(slug).trim() !== '') {
+      const cleaned = sanitizeSlug(slug);
+      if (cleaned.length < 3) {
+        return { error: 'Custom link name must be at least 3 letters or numbers', status: 400 };
+      }
+      if (this.idByToken.has(cleaned)) {
+        return { error: 'That custom link name is already in use', status: 409 };
+      }
+      token = cleaned;
+    }
+
     const device = {
       id,
       token,
@@ -153,9 +175,26 @@ export class DeviceStore {
     return device;
   }
 
-  update(id, { name, color } = {}) {
+  update(id, { name, color, slug } = {}) {
     const device = this.devicesById.get(id);
     if (!device) return null;
+
+    if (slug !== undefined && String(slug).trim() !== '') {
+      const cleaned = sanitizeSlug(slug);
+      if (cleaned.length < 3) {
+        return { error: 'Custom link name must be at least 3 letters or numbers', status: 400 };
+      }
+      const existingOwner = this.idByToken.get(cleaned);
+      if (existingOwner && existingOwner !== id) {
+        return { error: 'That custom link name is already in use', status: 409 };
+      }
+      if (cleaned !== device.token) {
+        this.idByToken.delete(device.token);
+        device.token = cleaned;
+        this.idByToken.set(cleaned, id);
+      }
+    }
+
     if (name !== undefined) {
       device.name = sanitizeName(name);
     }

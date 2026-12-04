@@ -40,6 +40,7 @@
     createModal: document.getElementById('createModal'),
     createForm: document.getElementById('createForm'),
     deviceNameInput: document.getElementById('deviceNameInput'),
+    deviceSlugInput: document.getElementById('deviceSlugInput'),
     colorSwatches: document.getElementById('colorSwatches'),
     shareModal: document.getElementById('shareModal'),
     shareDeviceName: document.getElementById('shareDeviceName'),
@@ -596,6 +597,7 @@
 
   els.openCreateBtn.addEventListener('click', () => {
     els.deviceNameInput.value = '';
+    els.deviceSlugInput.value = '';
     openModal('createModal');
     setTimeout(() => els.deviceNameInput.focus(), 50);
   });
@@ -613,15 +615,21 @@
   els.createForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const name = els.deviceNameInput.value.trim();
+    const slug = els.deviceSlugInput.value.trim();
     if (!name) return;
 
     try {
       const res = await apiFetch('/api/devices', {
         method: 'POST',
-        body: JSON.stringify({ name, color: state.selectedColor }),
+        body: JSON.stringify({
+          name,
+          color: state.selectedColor,
+          ...(slug ? { slug } : {}),
+        }),
       });
       if (!res.ok) {
-        toast('Could not create tracking link');
+        const errData = await res.json().catch(() => ({}));
+        toast(errData.error || 'Could not create tracking link');
         return;
       }
       const { device } = await res.json();

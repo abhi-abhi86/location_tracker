@@ -103,9 +103,19 @@
           <input
             type="text"
             id="deviceNameInput"
-            placeholder="e.g., My Phone, Bike Tracker, Spare Android"
+            placeholder="e.g., Aurora Pulse, My Phone, Bike Tracker"
             maxlength="50"
             required
+            autocomplete="off"
+          />
+        </div>
+        <div class="form-group">
+          <label for="deviceSlugInput">Custom Link Name (optional)</label>
+          <input
+            type="text"
+            id="deviceSlugInput"
+            placeholder="e.g., aurora-pulse (leave blank for random)"
+            maxlength="40"
             autocomplete="off"
           />
         </div>
