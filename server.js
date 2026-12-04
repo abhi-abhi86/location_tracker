@@ -41,19 +41,34 @@ function formatDeviceForClient(device, baseUrl = '') {
 }
 
 export function createServer(options = {}) {
+  const isVercel = Boolean(process.env.VERCEL);
   const dashboardPin =
     options.dashboardPin !== undefined
       ? options.dashboardPin
       : (process.env.DASHBOARD_PIN || '').trim();
 
+  const redisUrl =
+    process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '';
+  const redisToken =
+    process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '';
+  const redisConfig =
+    options.redisConfig !== undefined
+      ? options.redisConfig
+      : redisUrl && redisToken
+        ? { url: redisUrl.replace(/\/+$/, ''), token: redisToken }
+        : null;
+
   const dataFile =
     options.dataFile !== undefined
       ? options.dataFile
-      : process.env.DISABLE_PERSISTENCE === 'true'
+      : redisConfig || process.env.DISABLE_PERSISTENCE === 'true'
         ? null
-        : process.env.DATA_FILE || path.join(__dirname, 'data', 'store.json');
+        : process.env.DATA_FILE ||
+          (isVercel
+            ? '/tmp/pulsetrack-store.json'
+            : path.join(__dirname, 'data', 'store.json'));
 
-  const store = new DeviceStore(dataFile);
+  const store = new DeviceStore(dataFile, redisConfig);
   const app = express();
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
@@ -65,6 +80,19 @@ export function createServer(options = {}) {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
   app.use(express.static(path.join(__dirname, 'public')));
+
+  // Ensure remote Redis store is hydrated before handling API requests
+  app.use('/api', async (_req, _res, next) => {
+    try {
+      await store.ready;
+      if (redisConfig) {
+        await store.syncFromRemote();
+      }
+    } catch {
+      // Continue with in-memory state
+    }
+    next();
+  });
 
   const activeSocketsByDeviceId = new Map();
 
@@ -139,19 +167,20 @@ export function createServer(options = {}) {
     res.json({ devices });
   });
 
-  app.post('/api/devices', requireDashboardAuth, (req, res) => {
+  app.post('/api/devices', requireDashboardAuth, async (req, res) => {
     const { name, color, slug } = req.body || {};
     const device = store.create({ name, color, slug });
     if (device?.error) {
       return res.status(device.status || 400).json({ error: device.error });
     }
+    await store.flush();
     const baseUrl = getBaseUrl(req);
     const serialized = formatDeviceForClient(device, baseUrl);
     io.to('dashboards').emit('device:created', formatDeviceForClient(device));
     return res.status(201).json({ device: serialized });
   });
 
-  app.patch('/api/devices/:id', requireDashboardAuth, (req, res) => {
+  app.patch('/api/devices/:id', requireDashboardAuth, async (req, res) => {
     const { name, color, slug } = req.body || {};
     const device = store.update(req.params.id, { name, color, slug });
     if (!device) {
@@ -160,6 +189,7 @@ export function createServer(options = {}) {
     if (device.error) {
       return res.status(device.status || 400).json({ error: device.error });
     }
+    await store.flush();
     const baseUrl = getBaseUrl(req);
     io.to('dashboards').emit('device:updated', formatDeviceForClient(device));
     io.to(`tracker:${device.id}`).emit('tracker:meta', {
@@ -169,11 +199,12 @@ export function createServer(options = {}) {
     return res.json({ device: formatDeviceForClient(device, baseUrl) });
   });
 
-  app.delete('/api/devices/:id', requireDashboardAuth, (req, res) => {
+  app.delete('/api/devices/:id', requireDashboardAuth, async (req, res) => {
     const deleted = store.delete(req.params.id);
     if (!deleted) {
       return res.status(404).json({ error: 'Device not found' });
     }
+    await store.flush();
     io.to(`tracker:${deleted.id}`).emit('tracker:revoked', {
       reason: 'This tracking link was removed from the dashboard.',
     });
@@ -182,11 +213,12 @@ export function createServer(options = {}) {
     return res.json({ ok: true, id: deleted.id });
   });
 
-  app.post('/api/devices/:id/clear-trail', requireDashboardAuth, (req, res) => {
+  app.post('/api/devices/:id/clear-trail', requireDashboardAuth, async (req, res) => {
     const device = store.clearTrail(req.params.id);
     if (!device) {
       return res.status(404).json({ error: 'Device not found' });
     }
+    await store.flush();
     io.to('dashboards').emit('device:trail_cleared', {
       id: device.id,
       trail: device.trail,
@@ -271,12 +303,13 @@ export function createServer(options = {}) {
   });
 
   // HTTP fallback for mobile location updates (when WS reconnects or cellular drops WS)
-  app.post('/api/track/:token/location', (req, res) => {
+  app.post('/api/track/:token/location', async (req, res) => {
     const result = store.recordLocation(req.params.token, req.body);
     if (result.error) {
       const status = result.error === 'Device not found' ? 404 : 400;
       return res.status(status).json({ error: result.error });
     }
+    await store.flush();
     io.to('dashboards').emit('device:location', {
       id: result.device.id,
       latest: result.point,
@@ -421,6 +454,8 @@ export function createServer(options = {}) {
 const isMainModule =
   process.argv[1] && path.resolve(process.argv[1]) === __filename;
 
+const defaultInstance = isMainModule ? null : createServer();
+
 if (isMainModule) {
   const PORT = Number(process.env.PORT) || 3000;
   const HOST = process.env.HOST || '0.0.0.0';
@@ -442,3 +477,5 @@ if (isMainModule) {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }
+
+export default defaultInstance?.httpServer;

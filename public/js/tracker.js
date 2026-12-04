@@ -113,6 +113,7 @@
   function connectSocket() {
     if (socket) return;
     socket = io({
+      transports: ['websocket'],
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
     });
@@ -188,6 +189,7 @@
 
   function onDelivered(payload) {
     updatesSent += 1;
+    setConnBadge('online', 'Sharing Live');
     els.updatesVal.textContent = String(updatesSent);
     els.lastSentVal.textContent = new Date().toLocaleTimeString([], {
       hour: '2-digit',

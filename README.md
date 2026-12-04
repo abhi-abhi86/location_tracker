@@ -13,11 +13,25 @@ A deploy-ready Node.js + Socket.IO web application that generates private, share
 
 ---
 
-## Deploy Online (Recommended — Free HTTPS + WebSockets)
+## Deploy Online (Free HTTPS + Real-Time WebSockets)
 
-Mobile browsers **require HTTPS** to allow GPS location access. Deploying to **Render** or **Railway** gives you a permanent `https://` URL with WebSocket support in a couple of minutes.
+Mobile browsers **require HTTPS** to allow GPS location access. This project deploys cleanly to **Vercel** (with Fluid Compute WebSockets), **Render**, or **Railway**.
 
-### Option 1: Deploy to Render (1-Click Blueprint)
+### Option 1: Deploy to Vercel
+
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fabhi-abhi86%2Flocation_tracker)
+
+Or deploy via the Vercel CLI:
+
+```bash
+npm i -g vercel
+vercel login
+vercel --prod
+```
+
+> **Tip for persistent storage on Vercel:** For durable multi-instance persistence across cold starts, connect a free **Upstash Redis** store from the Vercel Marketplace (`vercel integration add upstash`) — the server automatically detects `UPSTASH_REDIS_REST_URL` / `KV_REST_API_URL` with zero extra code.
+
+### Option 2: Deploy to Render (1-Click Blueprint)
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/abhi-abhi86/location_tracker)
 
@@ -25,17 +39,13 @@ Mobile browsers **require HTTPS** to allow GPS location access. Deploying to **R
 2. Render automatically reads `render.yaml`.
 3. (Recommended) Set the `DASHBOARD_PIN` environment variable to a secret PIN of your choice.
 4. Click **Apply** / **Create Web Service**.
-5. Once live, open `https://<your-service>.onrender.com`, click **Create Mobile Link**, and send the link (or scan the QR code) on your phone.
 
-### Option 2: Deploy to Railway
+### Option 3: Deploy to Railway
 
-1. Push this folder to GitHub.
-2. Go to [railway.app](https://railway.app) → **New Project** → **Deploy from GitHub repo**.
-3. Railway automatically builds using `Dockerfile` or `package.json`.
-4. In **Settings → Networking**, click **Generate Domain** to get your public `https://` URL.
-5. (Recommended) Add `DASHBOARD_PIN` in **Variables**.
-
-> **Note on Vercel:** Vercel serverless functions do not natively maintain persistent in-memory WebSocket servers (`socket.io`), so **Render** or **Railway** is recommended for real-time live tracking without an external database/relay.
+1. Go to [railway.app](https://railway.app) → **New Project** → **Deploy from GitHub repo**.
+2. Railway automatically builds using `Dockerfile` or `package.json`.
+3. In **Settings → Networking**, click **Generate Domain** to get your public `https://` URL.
+4. (Recommended) Add `DASHBOARD_PIN` in **Variables**.
 
 ---
 

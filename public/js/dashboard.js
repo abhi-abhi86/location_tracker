@@ -481,13 +481,61 @@
     setTimeout(() => els.pinInput.focus(), 50);
   }
 
-  // Socket connection
+  // Socket connection + HTTP sync fallback (works on both Vercel Fluid Compute and Node servers)
+  let pollTimer = null;
+
+  async function syncDevicesOverHttp() {
+    try {
+      const res = await apiFetch('/api/devices');
+      if (!res.ok) return;
+      const { devices } = await res.json();
+      if (!Array.isArray(devices)) return;
+
+      const incomingIds = new Set(devices.map((d) => d.id));
+      for (const id of Array.from(state.devices.keys())) {
+        if (!incomingIds.has(id)) {
+          state.devices.delete(id);
+          removeDeviceMapLayer(id);
+          if (state.followingId === id) setFollow(null);
+        }
+      }
+      for (const d of devices) {
+        state.devices.set(d.id, d);
+        syncDeviceMapLayer(d);
+      }
+      renderDeviceList();
+      if (!state.socket || !state.socket.connected) {
+        els.connPill.className = 'conn-pill connected';
+        els.connText.textContent = 'Live synced';
+      }
+      if (!state.hasAutoFitted && devices.some((d) => d.latest)) {
+        state.hasAutoFitted = true;
+        fitAllDevices();
+      }
+    } catch {
+      // Handled by apiFetch / retry on next tick
+    }
+  }
+
+  function startHttpFallbackPoll() {
+    if (pollTimer) return;
+    pollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        syncDevicesOverHttp();
+      }
+    }, 3500);
+  }
+
   function connectSocket() {
     if (state.socket) {
       state.socket.disconnect();
     }
 
+    syncDevicesOverHttp();
+    startHttpFallbackPoll();
+
     const socket = io({
+      transports: ['websocket'],
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
     });

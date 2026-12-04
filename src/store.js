@@ -56,15 +56,85 @@ function finiteOrNull(value, min = -Infinity, max = Infinity) {
 }
 
 export class DeviceStore {
-  constructor(filePath = null) {
+  constructor(filePath = null, redisConfig = null) {
     this.filePath = filePath;
+    this.redisConfig = redisConfig;
+    this.redisKey = 'pulsetrack:devices:v1';
     this.devicesById = new Map();
     this.idByToken = new Map();
     this.saveTimer = null;
+    this.pendingRedisSave = Promise.resolve();
     this.colorCursor = 0;
+    this.ready = Promise.resolve();
 
-    if (this.filePath) {
+    if (this.redisConfig?.url && this.redisConfig?.token) {
+      this.ready = this._loadFromRedis();
+    } else if (this.filePath) {
       this._loadFromDisk();
+    }
+  }
+
+  _hydrateDevices(devices) {
+    if (!Array.isArray(devices)) return;
+    this.devicesById.clear();
+    this.idByToken.clear();
+    for (const item of devices) {
+      if (!item?.id || !item?.token) continue;
+      const device = {
+        id: String(item.id),
+        token: String(item.token),
+        name: sanitizeName(item.name),
+        color: sanitizeColor(item.color, this.colorCursor++),
+        createdAt: Number(item.createdAt) || Date.now(),
+        online: Boolean(item.online && item.lastSeen && Date.now() - Number(item.lastSeen) < 60000),
+        lastSeen: item.lastSeen ? Number(item.lastSeen) : null,
+        totalDistanceMeters: Number(item.totalDistanceMeters) || 0,
+        latest: item.latest || null,
+        trail: Array.isArray(item.trail) ? item.trail.slice(-MAX_TRAIL_POINTS) : [],
+      };
+      this.devicesById.set(device.id, device);
+      this.idByToken.set(device.token, device.id);
+    }
+  }
+
+  async _loadFromRedis() {
+    try {
+      const res = await fetch(`${this.redisConfig.url}/get/${encodeURIComponent(this.redisKey)}`, {
+        headers: { Authorization: `Bearer ${this.redisConfig.token}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.result) return;
+      const parsed = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
+      this._hydrateDevices(parsed?.devices);
+    } catch (err) {
+      console.warn('[store] Could not load from Redis:', err.message);
+    }
+  }
+
+  async syncFromRemote() {
+    if (this.redisConfig?.url && this.redisConfig?.token) {
+      await this._loadFromRedis();
+    }
+  }
+
+  async _saveToRedis() {
+    if (!this.redisConfig?.url || !this.redisConfig?.token) return;
+    try {
+      const payload = JSON.stringify({
+        savedAt: Date.now(),
+        devices: Array.from(this.devicesById.values()),
+      });
+      await fetch(`${this.redisConfig.url}/set/${encodeURIComponent(this.redisKey)}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.redisConfig.token}`,
+          'Content-Type': 'text/plain',
+        },
+        body: payload,
+      });
+    } catch (err) {
+      console.warn('[store] Could not persist to Redis:', err.message);
     }
   }
 
@@ -98,12 +168,22 @@ export class DeviceStore {
   }
 
   _scheduleSave() {
+    if (this.redisConfig?.url && this.redisConfig?.token) {
+      this.pendingRedisSave = this._saveToRedis();
+      return;
+    }
     if (!this.filePath) return;
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       this.saveNow();
     }, 1000);
+  }
+
+  async flush() {
+    if (this.redisConfig?.url && this.redisConfig?.token) {
+      await this.pendingRedisSave;
+    }
   }
 
   saveNow() {
