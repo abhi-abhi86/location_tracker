@@ -409,39 +409,105 @@
     });
   }
 
+  async function flushOfflineQueue() {
+    if (!token || !navigator.onLine) return;
+    const key = `pulsetrack_offline_${token}`;
+    let queue = [];
+    try {
+      queue = JSON.parse(localStorage.getItem(key) || '[]');
+    } catch {
+      queue = [];
+    }
+    if (!Array.isArray(queue) || queue.length === 0) return;
+
+    const remaining = [];
+    for (let i = 0; i < queue.length; i += 1) {
+      const item = queue[i];
+      try {
+        const res = await fetch(`/api/track/${encodeURIComponent(token)}/location`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(item),
+        });
+        if (res.status === 404) {
+          localStorage.removeItem(key);
+          showInvalid('This tracking link was removed from the dashboard.');
+          return;
+        }
+        if (!res.ok) {
+          remaining.push(...queue.slice(i));
+          break;
+        }
+      } catch {
+        remaining.push(...queue.slice(i));
+        break;
+      }
+    }
+
+    try {
+      if (remaining.length === 0) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, JSON.stringify(remaining.slice(-100)));
+      }
+    } catch {
+      // Ignore storage quota error
+    }
+  }
+
+  function enqueueOfflinePoint(payload) {
+    if (!token) return;
+    const key = `pulsetrack_offline_${token}`;
+    try {
+      const queue = JSON.parse(localStorage.getItem(key) || '[]');
+      const next = Array.isArray(queue) ? queue : [];
+      next.push(payload);
+      localStorage.setItem(key, JSON.stringify(next.slice(-100)));
+    } catch {
+      // Ignore storage quota error
+    }
+  }
+
+  window.addEventListener('online', () => {
+    flushOfflineQueue();
+  });
+
   async function sendLocation(payload) {
     // Throttle extreme high-frequency sensor bursts to at most 1 update/sec
     const now = Date.now();
     if (now - lastSendTs < 950) return;
     lastSendTs = now;
 
-    let delivered = false;
     if (socket && socket.connected) {
       socket.emit('location:update', payload, (ack) => {
         if (ack?.ok) {
           onDelivered(payload);
+          flushOfflineQueue();
+        } else {
+          enqueueOfflinePoint(payload);
         }
       });
-      delivered = true;
+      return;
     }
 
-    if (!delivered) {
-      try {
-        const res = await fetch(`/api/track/${encodeURIComponent(token)}/location`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        if (res.status === 404) {
-          showInvalid('This tracking link was removed from the dashboard.');
-          return;
-        }
-        if (res.ok) {
-          onDelivered(payload);
-        }
-      } catch {
-        // Will retry on next GPS fix or WS reconnect
+    try {
+      const res = await fetch(`/api/track/${encodeURIComponent(token)}/location`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 404) {
+        showInvalid('This tracking link was removed from the dashboard.');
+        return;
       }
+      if (res.ok) {
+        onDelivered(payload);
+        flushOfflineQueue();
+      } else {
+        enqueueOfflinePoint(payload);
+      }
+    } catch {
+      enqueueOfflinePoint(payload);
     }
   }
 
@@ -773,6 +839,9 @@
   });
 
   async function init() {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
     if (!token) {
       showInvalid('No tracking token found in this URL.');
       return;
