@@ -369,3 +369,63 @@ test('screen-sharing WebRTC signaling works end-to-end over Socket.IO', async ()
     await srv.close();
   }
 });
+
+test('lost-phone recovery: remote ring alarm and lost mode contact overlay', async () => {
+  const srv = await startTestServer({ dashboardPin: '' });
+  let dash = null;
+  let tracker = null;
+  try {
+    const createRes = await fetch(`${srv.baseUrl}/api/devices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Lost Phone' }),
+    });
+    assert.equal(createRes.status, 201);
+    const { device } = await createRes.json();
+
+    const wsUrl = srv.baseUrl.replace(/^http/, 'ws') + '/socket.io/?EIO=4&transport=websocket';
+    dash = await connectSocketIO(wsUrl);
+    tracker = await connectSocketIO(wsUrl);
+
+    dash.emit('join:dashboard', { pin: '' });
+    await dash.waitFor('devices:sync');
+
+    tracker.emit('join:tracker', { token: device.token });
+    await dash.waitFor('device:status');
+
+    // Dashboard triggers remote ring
+    dash.emit('device:ring', { deviceId: device.id, active: true });
+    const ringCmd = await tracker.waitFor('tracker:ring');
+    assert.equal(ringCmd.active, true);
+    const dashRing = await dash.waitFor('device:lost-status');
+    assert.equal(dashRing.lostMode.ringing, true);
+
+    // Tracker stops alarm
+    tracker.emit('tracker:ring-stop');
+    const dashRingStopped = await dash.waitFor('device:lost-status');
+    assert.equal(dashRingStopped.lostMode.ringing, false);
+
+    // Dashboard activates Lost Mode with recovery message & contact
+    dash.emit('device:lost-mode', {
+      deviceId: device.id,
+      active: true,
+      message: 'Please call to return my phone.',
+      contact: '+91 98765 43210',
+    });
+    const lostCmd = await tracker.waitFor('tracker:lost-mode');
+    assert.equal(lostCmd.active, true);
+    assert.equal(lostCmd.message, 'Please call to return my phone.');
+    assert.equal(lostCmd.contact, '+91 98765 43210');
+    const dashLostOn = await dash.waitFor('device:lost-status');
+    assert.equal(dashLostOn.lostMode.active, true);
+
+    // Tracker dismisses Lost Mode
+    tracker.emit('tracker:lost-dismiss');
+    const dashDismissed = await dash.waitFor('device:lost-status');
+    assert.equal(dashDismissed.lostMode.active, false);
+  } finally {
+    dash?.close();
+    tracker?.close();
+    await srv.close();
+  }
+});

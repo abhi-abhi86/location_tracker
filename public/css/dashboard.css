@@ -783,6 +783,38 @@ html, body {
   font-weight: 600;
 }
 
+.chip-btn.ringing {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(248, 113, 113, 0.65);
+  color: #fecaca;
+  font-weight: 600;
+}
+
+.chip-btn.lost-active {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(251, 191, 36, 0.6);
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.battery-low {
+  color: #fca5a5;
+  font-weight: 700;
+}
+
+.lost-banner-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 700;
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  vertical-align: middle;
+}
+
 /* Toasts */
 .toast-stack {
   position: fixed;

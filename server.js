@@ -96,11 +96,25 @@ export function createServer(options = {}) {
 
   const activeSocketsByDeviceId = new Map();
   const activeScreenByDeviceId = new Map(); // deviceId -> tracker socketId
+  const lostStateByDeviceId = new Map(); // deviceId -> { active, message, contact, ringing, updatedAt }
+
+  function getLostState(deviceId) {
+    return (
+      lostStateByDeviceId.get(deviceId) || {
+        active: false,
+        message: '',
+        contact: '',
+        ringing: false,
+        updatedAt: null,
+      }
+    );
+  }
 
   function serializeDevice(device, baseUrl = '') {
     return {
       ...formatDeviceForClient(device, baseUrl),
       screenSharing: activeScreenByDeviceId.has(device.id),
+      lostMode: getLostState(device.id),
     };
   }
 
@@ -230,6 +244,7 @@ export function createServer(options = {}) {
     });
     activeSocketsByDeviceId.delete(deleted.id);
     activeScreenByDeviceId.delete(deleted.id);
+    lostStateByDeviceId.delete(deleted.id);
     io.to('dashboards').emit('device:deleted', { id: deleted.id });
     return res.json({ ok: true, id: deleted.id });
   });
@@ -393,6 +408,7 @@ export function createServer(options = {}) {
             name: device.name,
             color: device.color,
           },
+          lostMode: getLostState(device.id),
         });
       }
     });
@@ -509,6 +525,89 @@ export function createServer(options = {}) {
         from: socket.id,
         candidate: payload.candidate,
       });
+    });
+
+    // Lost-phone recovery: Ring alarm & Lost Mode contact overlay
+    socket.on('device:ring', (payload = {}, ack) => {
+      if (!socket.rooms.has('dashboards')) {
+        if (typeof ack === 'function') ack({ ok: false, error: 'Unauthorized' });
+        return;
+      }
+      const deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId.trim() : '';
+      const device = store.getById(deviceId);
+      if (!device) {
+        if (typeof ack === 'function') ack({ ok: false, error: 'Device not found' });
+        return;
+      }
+      const prev = getLostState(deviceId);
+      const next = {
+        ...prev,
+        ringing: payload?.active !== undefined ? Boolean(payload.active) : true,
+        updatedAt: Date.now(),
+      };
+      lostStateByDeviceId.set(deviceId, next);
+      io.to(`tracker:${deviceId}`).emit('tracker:ring', { active: next.ringing });
+      io.to('dashboards').emit('device:lost-status', { id: deviceId, lostMode: next });
+      if (typeof ack === 'function') ack({ ok: true, lostMode: next });
+    });
+
+    socket.on('device:lost-mode', (payload = {}, ack) => {
+      if (!socket.rooms.has('dashboards')) {
+        if (typeof ack === 'function') ack({ ok: false, error: 'Unauthorized' });
+        return;
+      }
+      const deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId.trim() : '';
+      const device = store.getById(deviceId);
+      if (!device) {
+        if (typeof ack === 'function') ack({ ok: false, error: 'Device not found' });
+        return;
+      }
+      const prev = getLostState(deviceId);
+      const active = Boolean(payload?.active);
+      const message =
+        typeof payload?.message === 'string'
+          ? payload.message.trim().slice(0, 240)
+          : prev.message;
+      const contact =
+        typeof payload?.contact === 'string'
+          ? payload.contact.trim().slice(0, 60)
+          : prev.contact;
+
+      const next = {
+        active,
+        message: active ? message || 'This device has been marked as lost.' : '',
+        contact: active ? contact : '',
+        ringing: active ? prev.ringing : false,
+        updatedAt: Date.now(),
+      };
+      lostStateByDeviceId.set(deviceId, next);
+      io.to(`tracker:${deviceId}`).emit('tracker:lost-mode', next);
+      io.to('dashboards').emit('device:lost-status', { id: deviceId, lostMode: next });
+      if (typeof ack === 'function') ack({ ok: true, lostMode: next });
+    });
+
+    socket.on('tracker:ring-stop', () => {
+      const deviceId = socket.data.deviceId;
+      if (!deviceId) return;
+      const prev = getLostState(deviceId);
+      if (!prev.ringing) return;
+      const next = { ...prev, ringing: false, updatedAt: Date.now() };
+      lostStateByDeviceId.set(deviceId, next);
+      io.to('dashboards').emit('device:lost-status', { id: deviceId, lostMode: next });
+    });
+
+    socket.on('tracker:lost-dismiss', () => {
+      const deviceId = socket.data.deviceId;
+      if (!deviceId) return;
+      const next = {
+        active: false,
+        message: '',
+        contact: '',
+        ringing: false,
+        updatedAt: Date.now(),
+      };
+      lostStateByDeviceId.set(deviceId, next);
+      io.to('dashboards').emit('device:lost-status', { id: deviceId, lostMode: next });
     });
 
     socket.on('tracker:stop', () => {

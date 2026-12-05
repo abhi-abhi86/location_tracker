@@ -34,6 +34,20 @@
         <h1 id="deviceName">Mobile Device</h1>
       </div>
 
+      <div class="sharing-pills-row" aria-label="Active sharing status">
+        <div class="status-pill" id="gpsStatusPill">
+          <span class="pill-dot"></span>
+          <span id="gpsStatusLabel">GPS: Off</span>
+        </div>
+        <div class="status-pill" id="screenStatusPill">
+          <span class="pill-dot"></span>
+          <span id="screenStatusLabel">Screen: Off</span>
+        </div>
+        <div class="status-pill timer" id="sessionTimerPill">
+          <span id="sessionTimerLabel">Sharing: 00:00</span>
+        </div>
+      </div>
+
       <div class="alert-box hidden" id="httpsWarning">
         <strong>HTTPS Required:</strong> Mobile browsers block GPS on insecure HTTP links. Open this app via its deployed <code>https://</code> URL.
       </div>
@@ -93,6 +107,36 @@
         Keep this browser tab open while sharing so your phone continues sending live GPS updates.
       </div>
     </section>
+
+    <!-- Lost Mode Full-Screen Contact Overlay -->
+    <section class="lost-overlay hidden" id="lostOverlay" role="alertdialog" aria-modal="true">
+      <div class="lost-card">
+        <div class="lost-badge">LOST DEVICE MODE</div>
+        <h2 id="lostHeading">This phone has been marked as lost</h2>
+        <p class="lost-message" id="lostMessageText"></p>
+        <a class="lost-call-btn hidden" id="lostCallLink" href="#">Call Owner</a>
+        <div class="lost-actions">
+          <button type="button" class="secondary-action hidden" id="lostShareScreenBtn">
+            Share Screen with Owner
+          </button>
+          <button type="button" class="primary-action stop hidden" id="lostStopRingBtn">
+            Stop Alarm
+          </button>
+          <button type="button" class="secondary-action" id="lostDismissBtn">
+            I Found This Phone / Dismiss
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Ringing Alarm Banner (when ringing without Lost Mode message) -->
+    <div class="ring-banner hidden" id="ringBanner">
+      <div class="ring-banner-text">
+        <strong>Find My Phone Alarm</strong>
+        <span>Ringing from dashboard…</span>
+      </div>
+      <button type="button" class="ring-stop-btn" id="ringStopBtn">Stop Alarm</button>
+    </div>
   </main>
 
   <script src="/socket.io/socket.io.js"></script>

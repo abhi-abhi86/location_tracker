@@ -197,6 +197,45 @@
     </div>
   </div>
 
+  <!-- Lost Mode Modal -->
+  <div class="modal-backdrop hidden" id="lostModal" role="dialog" aria-modal="true" aria-labelledby="lostModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="lostModalTitle">Lost Device Mode</h2>
+        <button class="icon-btn" data-close-modal="lostModal" aria-label="Close">&times;</button>
+      </div>
+      <form id="lostForm">
+        <p class="share-hint">
+          Display a full-screen recovery message on <strong id="lostTargetName"></strong> so anyone who finds it can contact you immediately.
+        </p>
+        <div class="form-group">
+          <label for="lostMessageInput">Recovery Message</label>
+          <input
+            type="text"
+            id="lostMessageInput"
+            placeholder="e.g., This phone is lost. Please call me to return it."
+            maxlength="240"
+            required
+          />
+        </div>
+        <div class="form-group">
+          <label for="lostContactInput">Callback Phone Number (optional)</label>
+          <input
+            type="text"
+            id="lostContactInput"
+            placeholder="e.g., +91 98765 43210"
+            maxlength="60"
+          />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost hidden" id="disableLostModeBtn">Turn Off Lost Mode</button>
+          <button type="button" class="btn btn-ghost" data-close-modal="lostModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Activate Lost Mode</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 

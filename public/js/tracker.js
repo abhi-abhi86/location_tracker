@@ -10,6 +10,12 @@
     invalidMessage: document.getElementById('invalidMessage'),
     trackerCard: document.getElementById('trackerCard'),
     deviceName: document.getElementById('deviceName'),
+    gpsStatusPill: document.getElementById('gpsStatusPill'),
+    gpsStatusLabel: document.getElementById('gpsStatusLabel'),
+    screenStatusPill: document.getElementById('screenStatusPill'),
+    screenStatusLabel: document.getElementById('screenStatusLabel'),
+    sessionTimerPill: document.getElementById('sessionTimerPill'),
+    sessionTimerLabel: document.getElementById('sessionTimerLabel'),
     httpsWarning: document.getElementById('httpsWarning'),
     radarStage: document.getElementById('radarStage'),
     statusText: document.getElementById('statusText'),
@@ -23,6 +29,14 @@
     lastSentVal: document.getElementById('lastSentVal'),
     coordsVal: document.getElementById('coordsVal'),
     wakeLockNote: document.getElementById('wakeLockNote'),
+    lostOverlay: document.getElementById('lostOverlay'),
+    lostMessageText: document.getElementById('lostMessageText'),
+    lostCallLink: document.getElementById('lostCallLink'),
+    lostShareScreenBtn: document.getElementById('lostShareScreenBtn'),
+    lostStopRingBtn: document.getElementById('lostStopRingBtn'),
+    lostDismissBtn: document.getElementById('lostDismissBtn'),
+    ringBanner: document.getElementById('ringBanner'),
+    ringStopBtn: document.getElementById('ringStopBtn'),
   };
 
   let socket = null;
@@ -36,6 +50,12 @@
   let lastSendTs = 0;
   let screenStream = null;
   let isScreenSharing = false;
+  let sessionStartTime = null;
+  let sessionTimerInterval = null;
+  let audioCtx = null;
+  let ringInterval = null;
+  let isRinging = false;
+  let lostModeActive = false;
   const peerConnections = new Map(); // viewerId -> RTCPeerConnection
   const RTC_CONFIG = {
     iceServers: [
@@ -43,6 +63,65 @@
       { urls: 'stun:stun1.l.google.com:19302' },
     ],
   };
+
+  function formatDuration(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    const mm = String(mins).padStart(2, '0');
+    const ss = String(secs).padStart(2, '0');
+    return hrs > 0 ? `${String(hrs).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function renderSessionTimer() {
+    if (!sessionStartTime) {
+      els.sessionTimerLabel.textContent = 'Sharing: 00:00';
+      els.sessionTimerPill.classList.remove('active');
+      return;
+    }
+    const elapsed = Date.now() - sessionStartTime;
+    els.sessionTimerLabel.textContent = `Sharing for ${formatDuration(elapsed)}`;
+    els.sessionTimerPill.classList.add('active');
+  }
+
+  function updateSharingIndicators() {
+    if (isSharing && updatesSent > 0) {
+      els.gpsStatusPill.className = 'status-pill live';
+      els.gpsStatusLabel.textContent = 'GPS: Live';
+    } else if (isSharing) {
+      els.gpsStatusPill.className = 'status-pill pending';
+      els.gpsStatusLabel.textContent = 'GPS: Waiting';
+    } else {
+      els.gpsStatusPill.className = 'status-pill';
+      els.gpsStatusLabel.textContent = 'GPS: Off';
+    }
+
+    if (isScreenSharing) {
+      els.screenStatusPill.className = 'status-pill live';
+      els.screenStatusLabel.textContent = 'Screen: Live';
+    } else {
+      els.screenStatusPill.className = 'status-pill';
+      els.screenStatusLabel.textContent = 'Screen: Off';
+    }
+
+    if (isSharing || isScreenSharing) {
+      if (!sessionStartTime) {
+        sessionStartTime = Date.now();
+      }
+      renderSessionTimer();
+      if (!sessionTimerInterval) {
+        sessionTimerInterval = setInterval(renderSessionTimer, 1000);
+      }
+    } else {
+      if (sessionTimerInterval) {
+        clearInterval(sessionTimerInterval);
+        sessionTimerInterval = null;
+      }
+      sessionStartTime = null;
+      renderSessionTimer();
+    }
+  }
 
   function setConnBadge(mode, label) {
     els.connBadge.className = `conn-badge ${mode}`;
@@ -114,9 +193,119 @@
   });
 
   // If wakeLock couldn't be acquired before a user gesture, retry on first touch/click
+  // Also unlock Web Audio so remote "Ring Phone" alarm can play if the phone is misplaced.
+  function unlockAudio() {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) {
+        audioCtx = new Ctx();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+    } catch {
+      // Optional browser capability
+    }
+  }
+
+  function playSirenPulse() {
+    try {
+      unlockAudio();
+      if (!audioCtx || audioCtx.state !== 'running') return;
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(880, now);
+      osc.frequency.setValueAtTime(1180, now + 0.22);
+      osc.frequency.setValueAtTime(880, now + 0.44);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.65, now + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.68);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.7);
+    } catch {
+      // Ignore audio errors
+    }
+  }
+
+  function updateRingUi() {
+    els.lostStopRingBtn.classList.toggle('hidden', !isRinging);
+    els.ringBanner.classList.toggle('hidden', !isRinging || lostModeActive);
+  }
+
+  function startRinging() {
+    if (isRinging) return;
+    isRinging = true;
+    updateRingUi();
+    playSirenPulse();
+    if (typeof navigator.vibrate === 'function') {
+      navigator.vibrate([500, 200, 500, 200]);
+    }
+    ringInterval = setInterval(() => {
+      playSirenPulse();
+      if (typeof navigator.vibrate === 'function') {
+        navigator.vibrate([500, 200, 500]);
+      }
+    }, 950);
+  }
+
+  function stopRinging(notifyServer = true) {
+    isRinging = false;
+    if (ringInterval) {
+      clearInterval(ringInterval);
+      ringInterval = null;
+    }
+    if (typeof navigator.vibrate === 'function') {
+      navigator.vibrate(0);
+    }
+    updateRingUi();
+    if (notifyServer && socket && socket.connected) {
+      socket.emit('tracker:ring-stop');
+    }
+  }
+
+  function applyLostMode(lostMode) {
+    const active = Boolean(lostMode?.active);
+    lostModeActive = active;
+    if (active) {
+      els.lostMessageText.textContent =
+        lostMode.message || 'This device has been marked as lost by its owner.';
+      const contact = (lostMode.contact || '').trim();
+      if (contact) {
+        els.lostCallLink.href = `tel:${contact.replace(/[^+\d]/g, '') || contact}`;
+        els.lostCallLink.textContent = `Call Owner (${contact})`;
+        els.lostCallLink.classList.remove('hidden');
+      } else {
+        els.lostCallLink.classList.add('hidden');
+      }
+      const canShareScreen =
+        !isScreenSharing &&
+        window.isSecureContext &&
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.getDisplayMedia === 'function';
+      els.lostShareScreenBtn.classList.toggle('hidden', !canShareScreen);
+      els.lostOverlay.classList.remove('hidden');
+    } else {
+      els.lostOverlay.classList.add('hidden');
+    }
+
+    if (lostMode?.ringing) {
+      startRinging();
+    } else if (lostMode && lostMode.ringing === false) {
+      stopRinging(false);
+    } else {
+      updateRingUi();
+    }
+  }
+
   document.addEventListener(
     'pointerdown',
     () => {
+      unlockAudio();
       if (isSharing && !wakeLock) {
         acquireWakeLock();
       }
@@ -150,7 +339,21 @@
     });
 
     socket.on('tracker:revoked', ({ reason }) => {
+      stopRinging(false);
+      applyLostMode({ active: false, ringing: false });
       showInvalid(reason || 'This tracking link was revoked.');
+    });
+
+    socket.on('tracker:ring', ({ active }) => {
+      if (active) {
+        startRinging();
+      } else {
+        stopRinging(false);
+      }
+    });
+
+    socket.on('tracker:lost-mode', (lostMode) => {
+      applyLostMode(lostMode);
     });
 
     socket.on('screen:watcher-join', async ({ viewerId }) => {
@@ -192,6 +395,9 @@
       }
       if (isScreenSharing) {
         socket.emit('screen:status', { sharing: true });
+      }
+      if (ack.lostMode) {
+        applyLostMode(ack.lostMode);
       }
       if (updatesSent > 0) {
         setConnBadge('online', 'Sharing Live');
@@ -242,6 +448,7 @@
   function onDelivered(payload) {
     updatesSent += 1;
     setConnBadge('online', 'Sharing Live');
+    updateSharingIndicators();
     els.updatesVal.textContent = String(updatesSent);
     els.lastSentVal.textContent = new Date().toLocaleTimeString([], {
       hour: '2-digit',
@@ -344,6 +551,7 @@
 
     hideGeoError();
     isSharing = true;
+    updateSharingIndicators();
     els.radarStage.classList.add('active');
     els.toggleShareBtn.classList.add('stop');
     els.toggleShareBtn.textContent = 'Stop Sharing Location';
@@ -361,6 +569,7 @@
 
   function stopSharing(notifyServer = true) {
     isSharing = false;
+    updateSharingIndicators();
     if (watchId !== null) {
       navigator.geolocation.clearWatch(watchId);
       watchId = null;
@@ -462,6 +671,7 @@
       });
       screenStream = stream;
       isScreenSharing = true;
+      updateSharingIndicators();
 
       for (const track of stream.getTracks()) {
         track.addEventListener('ended', () => {
@@ -491,6 +701,7 @@
   function stopScreenShare(notifyServer = true) {
     const wasSharing = isScreenSharing;
     isScreenSharing = false;
+    updateSharingIndicators();
 
     for (const viewerId of Array.from(peerConnections.keys())) {
       closePeerConnection(viewerId);
@@ -535,6 +746,22 @@
       stopScreenShare(true);
     } else {
       startScreenShare();
+    }
+  });
+
+  els.ringStopBtn.addEventListener('click', () => stopRinging(true));
+  els.lostStopRingBtn.addEventListener('click', () => stopRinging(true));
+  els.lostDismissBtn.addEventListener('click', () => {
+    stopRinging(false);
+    applyLostMode({ active: false, ringing: false });
+    if (socket && socket.connected) {
+      socket.emit('tracker:lost-dismiss');
+    }
+  });
+  els.lostShareScreenBtn.addEventListener('click', async () => {
+    await startScreenShare();
+    if (isScreenSharing) {
+      els.lostShareScreenBtn.classList.add('hidden');
     }
   });
 

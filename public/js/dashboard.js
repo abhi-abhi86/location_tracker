@@ -24,6 +24,9 @@
     watchingDeviceId: null,
     screenPeerConnection: null,
     screenSharerSocketId: null,
+    lostModalDeviceId: null,
+    lowBatteryAlerted: new Set(),
+    lastMoveAlertTs: new Map(),
   };
 
   const RTC_CONFIG = {
@@ -76,6 +79,12 @@
     screenVideoStage: document.getElementById('screenVideoStage'),
     screenVideo: document.getElementById('screenVideo'),
     screenViewerStatus: document.getElementById('screenViewerStatus'),
+    lostModal: document.getElementById('lostModal'),
+    lostForm: document.getElementById('lostForm'),
+    lostTargetName: document.getElementById('lostTargetName'),
+    lostMessageInput: document.getElementById('lostMessageInput'),
+    lostContactInput: document.getElementById('lostContactInput'),
+    disableLostModeBtn: document.getElementById('disableLostModeBtn'),
     toastStack: document.getElementById('toastStack'),
   };
 
@@ -393,23 +402,35 @@
       const card = document.createElement('article');
       card.className = `device-card${state.followingId === d.id ? ' following' : ''}`;
       const p = d.latest;
+      const isLowBattery =
+        p && p.battery !== null && p.battery !== undefined && p.battery <= 15 && !p.charging;
       const batteryText =
         p && p.battery !== null && p.battery !== undefined
-          ? `🔋 ${Math.round(p.battery)}%${p.charging ? '⚡' : ''}`
+          ? isLowBattery
+            ? `<span class="battery-low">🪫 ${Math.round(p.battery)}% Low</span>`
+            : `🔋 ${Math.round(p.battery)}%${p.charging ? '⚡' : ''}`
           : '';
 
       const coordsHtml = p
         ? `<div class="coords-row">
              <span>${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}</span>
-             <a href="https://maps.google.com/?q=${p.lat},${p.lng}" target="_blank" rel="noopener noreferrer">Google Maps ↗</a>
+             <span>
+               <a href="https://maps.google.com/?q=${p.lat},${p.lng}" target="_blank" rel="noopener noreferrer">Map ↗</a>
+               ·
+               <a href="https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lng}" target="_blank" rel="noopener noreferrer">Directions ↗</a>
+             </span>
            </div>`
         : `<div class="coords-row"><span>Waiting for phone to share GPS…</span></div>`;
+
+      const isRinging = Boolean(d.lostMode?.ringing);
+      const isLost = Boolean(d.lostMode?.active);
 
       card.innerHTML = `
         <div class="device-top">
           <div class="device-title-wrap">
             <span class="color-dot" style="background:${escapeHtml(d.color)};color:${escapeHtml(d.color)}"></span>
             <span class="device-name">${escapeHtml(d.name)}</span>
+            ${isLost ? '<span class="lost-banner-tag">LOST</span>' : ''}
           </div>
           <span class="status-badge ${d.online ? 'online' : 'offline'}">${d.online ? 'Live' : 'Offline'}</span>
         </div>
@@ -438,6 +459,12 @@
         ${coordsHtml}
         <div class="card-actions">
           ${d.screenSharing ? `<button class="chip-btn screen-live" data-action="watch-screen" data-id="${d.id}">Watch Screen</button>` : ''}
+          <button class="chip-btn${isRinging ? ' ringing' : ''}" data-action="ring" data-id="${d.id}" title="Play loud alarm on device">
+            ${isRinging ? 'Stop Ring' : 'Ring Phone'}
+          </button>
+          <button class="chip-btn${isLost ? ' lost-active' : ''}" data-action="lost-mode" data-id="${d.id}" title="Show recovery message on device">
+            ${isLost ? 'Lost Mode On' : 'Lost Mode'}
+          </button>
           <button class="chip-btn" data-action="copy" data-id="${d.id}">Copy Link</button>
           <button class="chip-btn" data-action="qr" data-id="${d.id}">QR Code</button>
           <button class="chip-btn${state.followingId === d.id ? ' active' : ''}" data-action="follow" data-id="${d.id}">
@@ -682,6 +709,24 @@
       }
       syncDeviceMapLayer(device);
       renderDeviceList();
+
+      const pt = update.latest;
+      if (pt && pt.battery !== null && pt.battery !== undefined && pt.battery <= 15 && !pt.charging) {
+        if (!state.lowBatteryAlerted.has(device.id)) {
+          state.lowBatteryAlerted.add(device.id);
+          toast(`Low battery (${Math.round(pt.battery)}%) on ${device.name} — save last location!`);
+        }
+      } else if (pt && pt.battery > 20) {
+        state.lowBatteryAlerted.delete(device.id);
+      }
+
+      if (device.lostMode?.active && pt && pt.speed !== null && pt.speed >= 0.5) {
+        const lastAlert = state.lastMoveAlertTs.get(device.id) || 0;
+        if (Date.now() - lastAlert > 20000) {
+          state.lastMoveAlertTs.set(device.id, Date.now());
+          toast(`Movement alert: ${device.name} is moving (${formatSpeed(pt.speed)})`);
+        }
+      }
     });
 
     socket.on('device:trail_cleared', ({ id, trail, totalDistanceMeters }) => {
@@ -716,6 +761,13 @@
         els.screenViewerStatus.textContent = 'Screen sharing ended by the device.';
         els.screenViewerStatus.classList.remove('hidden');
       }
+    });
+
+    socket.on('device:lost-status', ({ id, lostMode }) => {
+      const device = state.devices.get(id);
+      if (!device) return;
+      device.lostMode = lostMode;
+      renderDeviceList();
     });
 
     socket.on('screen:offer', async ({ from, deviceId, sdp }) => {
@@ -794,9 +846,43 @@
     btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
   });
 
-  [els.createModal, els.shareModal].forEach((backdrop) => {
+  [els.createModal, els.shareModal, els.lostModal].forEach((backdrop) => {
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) backdrop.classList.add('hidden');
+    });
+  });
+
+  els.lostForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const deviceId = state.lostModalDeviceId;
+    if (!deviceId || !state.socket || !state.socket.connected) {
+      toast('Live WebSocket connection required for Lost Mode.');
+      return;
+    }
+    const message = els.lostMessageInput.value.trim();
+    const contact = els.lostContactInput.value.trim();
+    state.socket.emit(
+      'device:lost-mode',
+      { deviceId, active: true, message, contact },
+      (ack) => {
+        if (!ack?.ok) {
+          toast(ack?.error || 'Could not activate Lost Mode');
+          return;
+        }
+        closeModal('lostModal');
+        toast('Lost Mode activated on device');
+      }
+    );
+  });
+
+  els.disableLostModeBtn.addEventListener('click', () => {
+    const deviceId = state.lostModalDeviceId;
+    if (!deviceId || !state.socket || !state.socket.connected) return;
+    state.socket.emit('device:lost-mode', { deviceId, active: false }, (ack) => {
+      if (ack?.ok) {
+        closeModal('lostModal');
+        toast('Lost Mode turned off');
+      }
     });
   });
 
@@ -856,6 +942,28 @@
 
     if (action === 'watch-screen') {
       openScreenViewer(device);
+    } else if (action === 'ring') {
+      if (!state.socket || !state.socket.connected) {
+        toast('Live WebSocket connection required to ring phone.');
+        return;
+      }
+      const nextRing = !Boolean(device.lostMode?.ringing);
+      state.socket.emit('device:ring', { deviceId: id, active: nextRing }, (ack) => {
+        if (!ack?.ok) {
+          toast(ack?.error || 'Could not ring device');
+          return;
+        }
+        toast(nextRing ? `Ringing ${device.name}…` : `Stopped alarm on ${device.name}`);
+      });
+    } else if (action === 'lost-mode') {
+      state.lostModalDeviceId = id;
+      els.lostTargetName.textContent = device.name;
+      els.lostMessageInput.value =
+        device.lostMode?.message || 'This phone is lost. Please call me to return it.';
+      els.lostContactInput.value = device.lostMode?.contact || '';
+      els.disableLostModeBtn.classList.toggle('hidden', !device.lostMode?.active);
+      openModal('lostModal');
+      setTimeout(() => els.lostMessageInput.focus(), 50);
     } else if (action === 'copy') {
       copyText(shareUrlFor(device));
     } else if (action === 'qr') {
