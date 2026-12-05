@@ -161,6 +161,44 @@ export function createServer(options = {}) {
     return safeEqual(String(candidate || ''), dashboardPin);
   }
 
+  const PIN_MAX_FAILS = 5;
+  const PIN_WINDOW_MS = 10 * 60 * 1000;
+  const pinFailuresByIp = new Map(); // ip -> { count, resetAt }
+
+  function getClientIp(reqOrSocket) {
+    if (!reqOrSocket) return 'unknown';
+    const fwd = reqOrSocket.headers?.['x-forwarded-for'] || reqOrSocket.handshake?.headers?.['x-forwarded-for'];
+    if (fwd) return String(fwd).split(',')[0].trim();
+    return reqOrSocket.ip || reqOrSocket.handshake?.address || 'unknown';
+  }
+
+  function checkPinRateLimit(ip) {
+    const entry = pinFailuresByIp.get(ip);
+    if (!entry) return { blocked: false };
+    if (Date.now() > entry.resetAt) {
+      pinFailuresByIp.delete(ip);
+      return { blocked: false };
+    }
+    if (entry.count >= PIN_MAX_FAILS) {
+      return { blocked: true, retryAfterSec: Math.ceil((entry.resetAt - Date.now()) / 1000) };
+    }
+    return { blocked: false };
+  }
+
+  function recordPinFailure(ip) {
+    const now = Date.now();
+    const entry = pinFailuresByIp.get(ip);
+    if (!entry || now > entry.resetAt) {
+      pinFailuresByIp.set(ip, { count: 1, resetAt: now + PIN_WINDOW_MS });
+      return;
+    }
+    entry.count += 1;
+  }
+
+  function clearPinFailures(ip) {
+    pinFailuresByIp.delete(ip);
+  }
+
   function requireDashboardAuth(req, res, next) {
     if (!dashboardPin) return next();
     const headerPin = req.headers['x-dashboard-pin'];
@@ -193,10 +231,20 @@ export function createServer(options = {}) {
   });
 
   app.post('/api/auth/verify', (req, res) => {
+    const ip = getClientIp(req);
+    const limit = checkPinRateLimit(ip);
+    if (limit.blocked) {
+      return res.status(429).json({
+        ok: false,
+        error: `Too many failed PIN attempts. Try again in ${limit.retryAfterSec}s.`,
+      });
+    }
     const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
     if (!isPinValid(pin)) {
+      recordPinFailure(ip);
       return res.status(401).json({ ok: false, error: 'Incorrect PIN' });
     }
+    clearPinFailures(ip);
     return res.json({ ok: true });
   });
 
@@ -208,8 +256,8 @@ export function createServer(options = {}) {
   });
 
   app.post('/api/devices', requireDashboardAuth, async (req, res) => {
-    const { name, color, slug } = req.body || {};
-    const device = store.create({ name, color, slug });
+    const { name, color, slug, ttlMinutes } = req.body || {};
+    const device = store.create({ name, color, slug, ttlMinutes });
     if (device?.error) {
       return res.status(device.status || 400).json({ error: device.error });
     }
@@ -369,12 +417,25 @@ export function createServer(options = {}) {
     let joinedDeviceId = null;
 
     socket.on('join:dashboard', (payload = {}, ack) => {
+      const ip = getClientIp(socket);
+      const limit = checkPinRateLimit(ip);
+      if (limit.blocked) {
+        if (typeof ack === 'function') {
+          ack({
+            ok: false,
+            error: `Too many failed PIN attempts. Try again in ${limit.retryAfterSec}s.`,
+          });
+        }
+        return;
+      }
       if (!isPinValid(payload?.pin)) {
+        recordPinFailure(ip);
         if (typeof ack === 'function') {
           ack({ ok: false, error: 'Invalid dashboard PIN' });
         }
         return;
       }
+      clearPinFailures(ip);
       socket.join('dashboards');
       const devices = store.list().map((d) => serializeDevice(d));
       socket.emit('devices:sync', { devices });

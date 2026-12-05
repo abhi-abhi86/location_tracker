@@ -429,3 +429,39 @@ test('lost-phone recovery: remote ring alarm and lost mode contact overlay', asy
     await srv.close();
   }
 });
+
+test('supports expiring links and rate-limits failed PIN attempts', async () => {
+  const srv = await startTestServer({ dashboardPin: '4321' });
+  try {
+    // 1. Expiring link sets expiresAt
+    const createRes = await fetch(`${srv.baseUrl}/api/devices`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-dashboard-pin': '4321',
+      },
+      body: JSON.stringify({ name: 'Temp Trip', ttlMinutes: 60 }),
+    });
+    assert.equal(createRes.status, 201);
+    const { device } = await createRes.json();
+    assert.ok(typeof device.expiresAt === 'number' && device.expiresAt > Date.now());
+
+    // 2. PIN brute-force rate limiting (5 failures -> 6th returns 429)
+    for (let i = 0; i < 5; i += 1) {
+      const bad = await fetch(`${srv.baseUrl}/api/auth/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '0000' }),
+      });
+      assert.equal(bad.status, 401);
+    }
+    const locked = await fetch(`${srv.baseUrl}/api/auth/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '4321' }),
+    });
+    assert.equal(locked.status, 429);
+  } finally {
+    await srv.close();
+  }
+});

@@ -27,6 +27,8 @@
     lostModalDeviceId: null,
     lowBatteryAlerted: new Set(),
     lastMoveAlertTs: new Map(),
+    demoTimer: null,
+    demoDeviceId: null,
   };
 
   const RTC_CONFIG = {
@@ -50,10 +52,12 @@
     deviceList: document.getElementById('deviceList'),
     emptyState: document.getElementById('emptyState'),
     openCreateBtn: document.getElementById('openCreateBtn'),
+    demoModeBtn: document.getElementById('demoModeBtn'),
     createModal: document.getElementById('createModal'),
     createForm: document.getElementById('createForm'),
     deviceNameInput: document.getElementById('deviceNameInput'),
     deviceSlugInput: document.getElementById('deviceSlugInput'),
+    deviceTtlSelect: document.getElementById('deviceTtlSelect'),
     colorSwatches: document.getElementById('colorSwatches'),
     shareModal: document.getElementById('shareModal'),
     shareDeviceName: document.getElementById('shareDeviceName'),
@@ -424,6 +428,14 @@
 
       const isRinging = Boolean(d.lostMode?.ringing);
       const isLost = Boolean(d.lostMode?.active);
+      let expiryText = '';
+      if (d.expiresAt) {
+        const remMin = Math.max(0, Math.round((d.expiresAt - Date.now()) / 60000));
+        expiryText =
+          remMin < 60
+            ? ` · Expires in ${remMin}m`
+            : ` · Expires in ${Math.round(remMin / 60)}h`;
+      }
 
       card.innerHTML = `
         <div class="device-top">
@@ -435,7 +447,7 @@
           <span class="status-badge ${d.online ? 'online' : 'offline'}">${d.online ? 'Live' : 'Offline'}</span>
         </div>
         <div class="device-meta-row">
-          <span>${d.online ? 'Updated' : 'Last seen'}: ${formatRelativeTime(d.lastSeen)}</span>
+          <span>${d.online ? 'Updated' : 'Last seen'}: ${formatRelativeTime(d.lastSeen)}${expiryText}</span>
           <span>${batteryText}</span>
         </div>
         <div class="telemetry-grid">
@@ -838,8 +850,77 @@
   els.openCreateBtn.addEventListener('click', () => {
     els.deviceNameInput.value = '';
     els.deviceSlugInput.value = '';
+    els.deviceTtlSelect.value = '';
     openModal('createModal');
     setTimeout(() => els.deviceNameInput.focus(), 50);
+  });
+
+  async function stopDemoMode() {
+    if (state.demoTimer) {
+      clearInterval(state.demoTimer);
+      state.demoTimer = null;
+    }
+    const demoId = state.demoDeviceId;
+    state.demoDeviceId = null;
+    els.demoModeBtn.textContent = 'Try Live Demo';
+    if (demoId) {
+      await apiFetch(`/api/devices/${demoId}`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+
+  els.demoModeBtn.addEventListener('click', async () => {
+    if (state.demoTimer) {
+      await stopDemoMode();
+      toast('Live demo stopped');
+      return;
+    }
+    try {
+      const res = await apiFetch('/api/devices', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Demo Runner',
+          color: '#22c55e',
+          ttlMinutes: 60,
+        }),
+      });
+      if (!res.ok) {
+        toast('Could not start live demo');
+        return;
+      }
+      const { device } = await res.json();
+      state.devices.set(device.id, device);
+      state.demoDeviceId = device.id;
+      els.demoModeBtn.textContent = 'Stop Live Demo';
+      setFollow(device.id);
+      renderDeviceList();
+      toast('Live demo running — watching simulated route');
+
+      let step = 0;
+      const sendDemoTick = async () => {
+        if (!state.demoDeviceId) return;
+        const angle = step * 0.16;
+        const lat = 37.7749 + Math.sin(angle) * 0.0045;
+        const lng = -122.4194 + Math.cos(angle) * 0.0055;
+        step += 1;
+        await fetch(`/api/track/${encodeURIComponent(device.token)}/location`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            lat,
+            lng,
+            accuracy: 7,
+            speed: 6.4,
+            battery: Math.max(12, 92 - step),
+            charging: false,
+            timestamp: Date.now(),
+          }),
+        }).catch(() => {});
+      };
+      await sendDemoTick();
+      state.demoTimer = setInterval(sendDemoTick, 1200);
+    } catch {
+      toast('Could not start live demo');
+    }
   });
 
   document.querySelectorAll('[data-close-modal]').forEach((btn) => {
@@ -902,6 +983,7 @@
     e.preventDefault();
     const name = els.deviceNameInput.value.trim();
     const slug = els.deviceSlugInput.value.trim();
+    const ttlMinutes = els.deviceTtlSelect.value ? Number(els.deviceTtlSelect.value) : null;
     if (!name) return;
 
     try {
@@ -911,6 +993,7 @@
           name,
           color: state.selectedColor,
           ...(slug ? { slug } : {}),
+          ...(ttlMinutes ? { ttlMinutes } : {}),
         }),
       });
       if (!res.ok) {

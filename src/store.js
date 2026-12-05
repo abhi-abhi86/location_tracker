@@ -86,6 +86,7 @@ export class DeviceStore {
         name: sanitizeName(item.name),
         color: sanitizeColor(item.color, this.colorCursor++),
         createdAt: Number(item.createdAt) || Date.now(),
+        expiresAt: item.expiresAt ? Number(item.expiresAt) : null,
         online: Boolean(item.online && item.lastSeen && Date.now() - Number(item.lastSeen) < 60000),
         lastSeen: item.lastSeen ? Number(item.lastSeen) : null,
         totalDistanceMeters: Number(item.totalDistanceMeters) || 0,
@@ -153,6 +154,7 @@ export class DeviceStore {
           name: sanitizeName(item.name),
           color: sanitizeColor(item.color, this.colorCursor++),
           createdAt: Number(item.createdAt) || Date.now(),
+          expiresAt: item.expiresAt ? Number(item.expiresAt) : null,
           online: false, // always start offline on server boot
           lastSeen: item.lastSeen ? Number(item.lastSeen) : null,
           totalDistanceMeters: Number(item.totalDistanceMeters) || 0,
@@ -207,22 +209,41 @@ export class DeviceStore {
     }
   }
 
+  _pruneExpired() {
+    const now = Date.now();
+    let changed = false;
+    for (const [id, device] of this.devicesById.entries()) {
+      if (device.expiresAt && now > device.expiresAt) {
+        this.devicesById.delete(id);
+        this.idByToken.delete(device.token);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this._scheduleSave();
+    }
+  }
+
   list() {
+    this._pruneExpired();
     return Array.from(this.devicesById.values()).sort(
       (a, b) => b.createdAt - a.createdAt
     );
   }
 
   getById(id) {
+    this._pruneExpired();
     return this.devicesById.get(id) || null;
   }
 
   getByToken(token) {
+    this._pruneExpired();
     const id = this.idByToken.get(token);
     return id ? this.devicesById.get(id) || null : null;
   }
 
-  create({ name, color, slug } = {}) {
+  create({ name, color, slug, ttlMinutes } = {}) {
+    this._pruneExpired();
     const id = crypto.randomBytes(8).toString('hex');
     let token = crypto.randomBytes(14).toString('base64url');
 
@@ -237,12 +258,16 @@ export class DeviceStore {
       token = cleaned;
     }
 
+    const ttlNum = finiteOrNull(ttlMinutes, 1, 525600);
+    const expiresAt = ttlNum ? Date.now() + ttlNum * 60 * 1000 : null;
+
     const device = {
       id,
       token,
       name: sanitizeName(name),
       color: sanitizeColor(color, this.colorCursor++),
       createdAt: Date.now(),
+      expiresAt,
       online: false,
       lastSeen: null,
       totalDistanceMeters: 0,
